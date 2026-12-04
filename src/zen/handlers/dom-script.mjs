@@ -52,10 +52,10 @@ export function createDomScriptHandlers(ctx) {
         { sandbox: 'bmcp' },
       );
 
-      if (res?.found === false) {
+      if (res?.ok === false || res?.found === false) {
         return {
           ok: false,
-          error: `Element not found: ${selector}`,
+          error: res?.error || `Element not found: ${selector}`,
           note: 'Without a match the answer would be the whole page.',
         };
       }
@@ -122,22 +122,25 @@ export function createDomScriptHandlers(ctx) {
       let lastPos = null;
       const MAX_ROUNDS = 300;
 
+      const stepFn = ctx.scripts.extractListStep || ctx.scripts.extractListRound;
       while (seen.size < maxRows && rounds < MAX_ROUNDS) {
         rounds++;
         const round = await ctx.callPageScript(
           tab.contextId,
-          ctx.scripts.extractListRound,
+          stepFn,
           [rowSel, containerSel, [...seen], scrollStep],
           { sandbox: 'bmcp' },
         );
-        const rows = Array.isArray(round?.texts) ? round.texts : [];
+        const rows = Array.isArray(round?.newRows) ? round.newRows : Array.isArray(round?.texts) ? round.texts : [];
         const before = seen.size;
         for (const row of rows) seen.add(row);
         const added = seen.size - before;
-        const grew = lastHeight !== null && round?.height > lastHeight;
-        const moved = lastPos !== null && round?.pos !== lastPos;
-        lastHeight = round?.height ?? lastHeight;
-        lastPos = round?.pos ?? lastPos;
+        const height = round?.scrollHeight ?? round?.height;
+        const pos = round?.scrollTop ?? round?.pos;
+        const grew = lastHeight !== null && height > lastHeight;
+        const moved = lastPos !== null && pos !== lastPos;
+        lastHeight = height ?? lastHeight;
+        lastPos = pos ?? lastPos;
 
         if (added === 0 && !grew && !moved) stable++;
         else stable = 0;
@@ -191,8 +194,9 @@ export function createDomScriptHandlers(ctx) {
       const dismissed = [];
       const skipped = [];
 
+      const dismissFn = ctx.scripts.dismissOverlays || ctx.scripts.dismissOverlaysPass;
       for (let i = 0; i < maxPasses; i++) {
-        const pass = await ctx.callPageScript(tab.contextId, ctx.scripts.dismissOverlaysPass, [scope], {
+        const pass = await ctx.callPageScript(tab.contextId, dismissFn, [scope], {
           sandbox: 'bmcp',
         });
         if (Array.isArray(pass?.dismissed)) dismissed.push(...pass.dismissed);
@@ -206,7 +210,7 @@ export function createDomScriptHandlers(ctx) {
     async list_frames({ chatId }) {
       const tab = await ctx.getActiveTab(chatId);
       const tree = await transport.send('browsingContext.getTree', { root: tab.contextId });
-      const frames = flattenFrames(tree?.nodes || []);
+      const frames = flattenFrames(tree?.contexts ?? tree?.nodes ?? []);
       return { frames };
     },
 
@@ -214,7 +218,7 @@ export function createDomScriptHandlers(ctx) {
       const tab = await ctx.getActiveTab(chatId);
       const frameIndex = params.frame_index ?? 0;
       const tree = await transport.send('browsingContext.getTree', { root: tab.contextId });
-      const frames = flattenFrames(tree?.nodes || []);
+      const frames = flattenFrames(tree?.contexts ?? tree?.nodes ?? []);
 
       if (frameIndex < 0 || frameIndex >= frames.length) {
         return {
@@ -242,12 +246,20 @@ export function createDomScriptHandlers(ctx) {
 
     async get_local_storage({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      if (ctx.scripts.storageOp) {
+        const value = await ctx.callPageScript(tab.contextId, ctx.scripts.storageOp, ['get', params.key ?? null]);
+        return { value };
+      }
       const value = await ctx.callPageScript(tab.contextId, ctx.scripts.getStorageItems, [params.key ?? null]);
       return { value };
     },
 
     async set_local_storage({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      if (ctx.scripts.storageOp) {
+        await ctx.callPageScript(tab.contextId, ctx.scripts.storageOp, ['set', params.key, params.value]);
+        return { ok: true };
+      }
       await ctx.callPageScript(tab.contextId, ctx.scripts.setStorageItem, [params.key, params.value]);
       return { ok: true };
     },
@@ -311,16 +323,17 @@ export function createDomScriptHandlers(ctx) {
           .callPageScript(tab.contextId, ctx.scripts.pollAskUserOverlay, [askId], { sandbox: 'bmcp' })
           .catch(() => null);
 
-        if (polled?.action === 'done') {
+        const status = polled?.status ?? polled?.action;
+        if (status === 'done') {
           return { acknowledged: true, action: 'done', values: polled.values || {} };
         }
-        if (polled?.action === 'skip') {
+        if (status === 'skip') {
           return { acknowledged: true, action: 'skip', values: {} };
         }
-        if (polled?.action === 'removed') {
+        if (status === 'removed') {
           return { acknowledged: false, action: 'removed_by_page', values: {} };
         }
-        if (polled?.action === 'replaced') {
+        if (status === 'replaced') {
           return { acknowledged: false, action: 'replaced', values: {} };
         }
 
@@ -388,7 +401,7 @@ export function createDomScriptHandlers(ctx) {
           return { clicked: false, error: 'grid must be 3 or 4' };
         }
         const detected = await ctx.callPageScript(tab.contextId, ctx.scripts.detectCaptcha, [], { sandbox: 'bmcp' });
-        const frame = detected?.challengeFrame;
+        const frame = detected?.gridInfo || detected?.challengeFrame;
         if (!frame) {
           return { clicked: false, reason: 'Challenge iframe not found. Take a screenshot to verify CAPTCHA state.' };
         }

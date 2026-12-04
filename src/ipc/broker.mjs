@@ -94,7 +94,8 @@ async function defaultHostFactory({ bidiUrl, transportFactory }) {
     import('../bidi/transport.mjs'),
   ]);
   const transport = (transportFactory ?? createBiDiTransport)({ url: bidiUrl });
-  return createZenSessionHost({ bidiUrl, transport, transportFactory });
+  const isolateContainers = process.env.ZEN_ISOLATE_CONTAINERS === '1';
+  return createZenSessionHost({ bidiUrl, transport, transportFactory, isolateContainers });
 }
 
 /**

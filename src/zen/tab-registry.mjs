@@ -534,12 +534,13 @@ export function createTabRegistry({
     return openPrompts.delete(contextId);
   }
 
-  function armDialog(contextId, { action, text, timeoutMs } = {}) {
+  function armDialog(contextId, { action, text, timeoutMs, resolve } = {}) {
     const now = Date.now();
     armedDialogs.set(contextId, {
       action,
       text,
       timeoutMs: timeoutMs ?? null,
+      resolve: typeof resolve === 'function' ? resolve : null,
       armedAt: now,
       expiresAt: typeof timeoutMs === 'number' && timeoutMs > 0 ? now + timeoutMs : null,
     });
@@ -556,6 +557,7 @@ export function createTabRegistry({
       action: entry.action,
       text: entry.text,
       timeoutMs: entry.timeoutMs,
+      resolve: entry.resolve,
       armedAt: entry.armedAt,
     };
   }

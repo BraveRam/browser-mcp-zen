@@ -125,9 +125,10 @@ function formatFileUploadResult(guard, files, extra) {
       note: 'Files were sent, but the input could not be read back.',
     };
   }
-  const attached = guard.attached || [];
-  const seen = guard.seen_in_field || [];
-  if (attached.length === 0 && (guard.cleared_by_page || seen.length > 0)) {
+  const attached = guard.currentFiles ?? guard.attached ?? [];
+  const seen = guard.seenInField ?? guard.seen_in_field ?? [];
+  const cleared = Boolean(guard.cleared_by_page || (attached.length === 0 && seen.length > 0));
+  if (attached.length === 0 && cleared) {
     return {
       ok: true,
       ...extra,
@@ -295,12 +296,12 @@ export function createInputHandlers(ctx) {
 
       const guard = ctx.scripts.readKeyGuard
         ? await ctx.callPageScript(contextId, ctx.scripts.readKeyGuard, [], { sandbox: 'bmcp' }).catch(() => null)
-        : { landed: true };
+        : { seen: true };
 
-      if (guard?.landed === true || guard?.navigated) {
+      if (guard?.landed === true || guard?.seen === true || guard?.navigated) {
         return { ok: true, key: params.key, landed: true };
       }
-      if (guard?.landed === false) {
+      if (guard?.landed === false || guard?.seen === false) {
         return { ok: false, key: params.key, landed: false, error: 'key-not-delivered' };
       }
       return { ok: true, key: params.key, landed: null, maybe_landed: true };
@@ -401,7 +402,9 @@ export function createInputHandlers(ctx) {
 
       const fillFn = ctx.scripts.fillElementValue || ctx.scripts.fillInputElement;
       const res = await ctx.callPageScript(tab.contextId, fillFn, [params.selector, expected], { sandbox: 'bmcp' });
-      if (!res?.found) return { ok: false, error: `Element not found: ${params.selector}` };
+      if (!res || res.ok === false || res.found === false) {
+        return { ok: false, error: res?.error || `Element not found: ${params.selector}`, method: 'bidi' };
+      }
       if (res.disabled) return { ok: false, error: 'field-disabled', method: 'bidi' };
       if (res.readonly) return { ok: false, error: 'field-readonly', method: 'bidi' };
 
@@ -409,16 +412,20 @@ export function createInputHandlers(ctx) {
       if (actual === '' && expected !== '') {
         return { ok: false, error: 'field-is-empty', value: actual, actual, method: 'bidi' };
       }
-      if (actual === expected) {
-        if (res.frameworkHeard === false) {
-          return { ok: true, value: actual, actual, framework_did_not_hear: true, method: 'bidi' };
-        }
-        return { ok: true, value: actual, actual, method: 'bidi' };
+      if (res.differs) {
+        return {
+          ok: true,
+          value: actual,
+          actual,
+          differs: true,
+          ...(res.unchanged ? { unchanged: true } : {}),
+          method: 'bidi',
+        };
       }
-      if (res.before !== undefined && actual === res.before) {
-        return { ok: true, value: actual, actual, differs: true, unchanged: true, method: 'bidi' };
+      if (res.framework_did_not_hear || res.frameworkHeard === false) {
+        return { ok: true, value: actual, actual, framework_did_not_hear: true, method: 'bidi' };
       }
-      return { ok: true, value: actual, actual, differs: true, method: 'bidi' };
+      return { ok: true, value: actual, actual, method: 'bidi' };
     },
 
     async scroll({ chatId, params }) {
@@ -448,7 +455,7 @@ export function createInputHandlers(ctx) {
               {
                 type: 'wheel',
                 id: 'wheel',
-                actions: [{ type: 'scroll', x: 400, y: 300, deltaX, deltaY }],
+                actions: [{ type: 'scroll', x: 10, y: 10, deltaX, deltaY }],
               },
             ],
           });
@@ -492,14 +499,15 @@ export function createInputHandlers(ctx) {
         return { ok: false, error: 'Missing `option` (text or value of option to select).' };
       }
 
-      const res = await ctx.callPageScript(
+      const selectFn = ctx.scripts.selectOption || ctx.scripts.selectOptionElement;
+      const check = await ctx.callPageScript(
         tab.contextId,
-        ctx.scripts.selectOptionElement,
-        [params.selector, wanted],
+        selectFn,
+        [params.selector, wanted, 'check'],
         { sandbox: 'bmcp' },
       );
 
-      if (res?.isCustom) {
+      if (check?.isNative === false) {
         const trigger = await resolveTarget(tab.contextId, params.selector, {});
         if (!trigger?.found) return { ok: false, error: `Dropdown trigger not found: ${params.selector}` };
         if (trigger.covered) {
@@ -510,6 +518,14 @@ export function createInputHandlers(ctx) {
         if (!openClick.ok && openClick.landed === false) return openClick;
 
         await sleep(Number(params.wait) || 300);
+        const picked = await ctx.callPageScript(
+          tab.contextId,
+          selectFn,
+          [params.selector, wanted, 'pick'],
+          { sandbox: 'bmcp' },
+        );
+        if (picked?.ok) return picked;
+
         const opt = await resolveTarget(tab.contextId, `text=${wanted}`, {});
         if (!opt?.found) {
           return { ok: false, error: `Option not found: ${wanted}`, trigger_clicked: true };
@@ -531,6 +547,12 @@ export function createInputHandlers(ctx) {
         };
       }
 
+      const res = await ctx.callPageScript(
+        tab.contextId,
+        selectFn,
+        [params.selector, wanted],
+        { sandbox: 'bmcp' },
+      );
       return res;
     },
 
@@ -550,18 +572,19 @@ export function createInputHandlers(ctx) {
       const waitMs = Number(params.wait_ms) || 3000;
       const results = [];
 
+      const comboboxFn = ctx.scripts.setCombobox || ctx.scripts.setComboboxStep;
       for (const val of values) {
         const openStep = await ctx.callPageScript(
           tab.contextId,
-          ctx.scripts.setComboboxStep,
-          [{ phase: 'prepare', selector: params.selector, value: val }],
+          comboboxFn,
+          [params.selector, 'check', val],
           { sandbox: 'bmcp' },
         );
-        if (openStep?.isNativeSelect) {
+        if (openStep?.error === 'native-select' || openStep?.isNativeSelect) {
           return { ok: false, error: 'native-select', selector: params.selector };
         }
-        if (!openStep?.found) {
-          results.push({ value: val, ok: false, error: 'input-not-found' });
+        if (openStep?.ok === false) {
+          results.push({ value: val, ok: false, error: openStep.error || 'input-not-found' });
           continue;
         }
 
@@ -579,13 +602,21 @@ export function createInputHandlers(ctx) {
         const deadline = Date.now() + waitMs;
         let selected = null;
         while (Date.now() < deadline) {
-          selected = await ctx.callPageScript(
+          const ready = await ctx.callPageScript(
             tab.contextId,
-            ctx.scripts.setComboboxStep,
-            [{ phase: 'select', selector: params.selector, value: val }],
+            comboboxFn,
+            [params.selector, 'hasOptions', val],
             { sandbox: 'bmcp' },
           );
-          if (selected?.ready || selected?.ok) break;
+          if (ready?.ready) {
+            selected = await ctx.callPageScript(
+              tab.contextId,
+              comboboxFn,
+              [params.selector, 'pick', val],
+              { sandbox: 'bmcp' },
+            );
+            if (selected?.ok) break;
+          }
           await sleep(100);
         }
 
@@ -604,31 +635,34 @@ export function createInputHandlers(ctx) {
         return { ok: false, error: `date must be ISO format YYYY-MM-DD, got: ${params.date}` };
       }
       const tab = await ctx.getActiveTab(chatId);
+      const dateFn = ctx.scripts.setDate || ctx.scripts.setDateElement;
       const res = await ctx.callPageScript(
         tab.contextId,
-        ctx.scripts.setDateElement,
+        dateFn,
         [params.selector, params.date, Boolean(params.skip_picker)],
         { sandbox: 'bmcp' },
       );
 
-      if (res?.needsTyping && res.text) {
+      if ((res?.method === 'needs-masked-or-picker' || res?.method === 'masked-info') && res.formattedDate) {
         const target = await resolveTarget(tab.contextId, params.selector, {});
         if (target?.found) {
           const pt = target.center || { x: target.x, y: target.y };
           await dispatchPointer(tab.contextId, pt.x, pt.y, 'click');
           await ctx.withInputLock(async () => {
-            await typeStringViaActions(tab.contextId, res.text);
+            await typeStringViaActions(tab.contextId, res.formattedDate);
           });
         }
         const readBack = await ctx
           .callPageScript(
             tab.contextId,
-            ctx.scripts.setDateElement,
-            [params.selector, params.date, true, { verifyOnly: true }],
+            dateFn,
+            [params.selector, params.date, true],
             { sandbox: 'bmcp' },
           )
           .catch(() => null);
-        if (readBack?.ok) return readBack;
+        if (readBack?.inputInfo?.value) {
+          return { ok: true, method: 'masked-typed', value: readBack.inputInfo.value, inputInfo: readBack.inputInfo };
+        }
       }
 
       return res;
@@ -642,9 +676,10 @@ export function createInputHandlers(ctx) {
       const tab = await ctx.getActiveTab(chatId);
       const selector = params.selector || 'input[type="file"]';
 
+      const findFn = ctx.scripts.findElementForInput || ctx.scripts.resolveElementRef;
       const nodeRef = await ctx.callPageScript(
         tab.contextId,
-        ctx.scripts.resolveElementRef,
+        findFn,
         [selector],
         { resultOwnership: 'root' },
       );
@@ -664,17 +699,21 @@ export function createInputHandlers(ctx) {
       const selector = params.selector || 'body';
 
       const inspected = await ctx
-        .callPageScript(tab.contextId, ctx.scripts.inspectFileInputs, [selector], { resultOwnership: 'root' })
+        .callPageScript(tab.contextId, ctx.scripts.inspectFileInputs, [selector], { sandbox: 'bmcp' })
         .catch(() => null);
-      const inspectedVal = inspected?.sharedId ? inspected : ctx.fromBiDiValue(inspected);
 
-      if (inspectedVal?.sharedId || inspected?.sharedId) {
-        const sharedId = inspected?.sharedId || inspectedVal.sharedId;
-        const guardSel = inspectedVal?.selector || `${selector} input[type="file"]`;
-        return setFilesOnSharedId(tab.contextId, guardSel, sharedId, files, {
-          method: 'hidden-input',
-          files,
-        });
+      const inspectedSel = inspected?.found ? inspected.input?.selector : inspected?.selector;
+      if (inspectedSel) {
+        const findFn = ctx.scripts.findElementForInput || ctx.scripts.resolveElementRef;
+        const nodeRef = await ctx
+          .callPageScript(tab.contextId, findFn, [inspectedSel], { resultOwnership: 'root' })
+          .catch(() => null);
+        if (nodeRef?.sharedId) {
+          return setFilesOnSharedId(tab.contextId, inspectedSel, nodeRef.sharedId, files, {
+            method: 'hidden-input',
+            files,
+          });
+        }
       }
 
       const timeout = Number(params.timeout) || 10_000;

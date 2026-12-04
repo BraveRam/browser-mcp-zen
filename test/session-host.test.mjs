@@ -30,13 +30,14 @@ function createFakeRegistry() {
     releaseChat(chatId) {
       chats.delete(chatId);
     },
-    registerTab({ chatId, contextId, url = 'about:blank', title = '', userContext = 'default' }) {
+    registerTab({ ownerChatId, chatId, contextId, url = 'about:blank', title = '', userContext = 'default' }) {
+      const owner = ownerChatId ?? chatId;
       const existing = tabsByContext.get(contextId);
       if (existing) return existing;
-      const tab = { tabId: nextTabId++, chatId, contextId, url, title, userContext, active: false };
+      const tab = { tabId: nextTabId++, chatId: owner, ownerChatId: owner, contextId, url, title, userContext, active: false };
       tabsById.set(tab.tabId, tab);
       tabsByContext.set(contextId, tab);
-      const chat = chats.get(chatId);
+      const chat = chats.get(owner);
       if (chat && chat.activeTabId == null) chat.activeTabId = tab.tabId;
       return tab;
     },

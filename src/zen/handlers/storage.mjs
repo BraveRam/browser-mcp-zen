@@ -91,7 +91,11 @@ export function createStorageHandlers(ctx) {
         const targetTab = ownedTabs.find((t) => {
           try {
             const u = new URL(t.url);
-            return u.hostname.toLowerCase() === auth.host && (t.userContext || 'default') === auth.userContext;
+            const hostname = u.hostname.toLowerCase();
+            return (
+              (hostname === auth.host || hostname.endsWith('.' + auth.host)) &&
+              (t.userContext || 'default') === auth.userContext
+            );
           } catch {
             return false;
           }

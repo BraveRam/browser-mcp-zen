@@ -13,13 +13,14 @@ export function createNavigationHandlers(ctx) {
       background: true,
       ...(userContext && userContext !== 'default' ? { userContext } : {}),
     });
-    const tab = ctx.registry.registerTab({
-      chatId,
+    const reg = ctx.registry.registerTab({
+      ownerChatId: chatId,
       contextId: created.context,
       url: 'about:blank',
       title: '',
       userContext: userContext || 'default',
     });
+    const tab = reg?.tab ?? reg;
     ctx.registry.setActiveTab?.(chatId, tab.tabId);
     return tab;
   }
@@ -51,6 +52,7 @@ export function createNavigationHandlers(ctx) {
 
     let offPrompt = () => {};
     let settled = false;
+    let beforeunloadBlockedPayload = null;
 
     const navPromise = transport.send(
       'browsingContext.navigate',
@@ -66,18 +68,19 @@ export function createNavigationHandlers(ctx) {
         if (prompt.armedResolution) {
           if (prompt.armedResolution.action === 'dismiss' && prompt.type === 'beforeunload') {
             settled = true;
+            beforeunloadBlockedPayload = {
+              ok: false,
+              error: 'beforeunload-blocked',
+              tab_id: tab.tabId,
+              requested_url: url,
+              sent: true,
+              url: currentUrl,
+              answered_by: 'handle_dialog',
+              note: 'The page asked "Leave site?" and an armed browser_handle_dialog answered Stay.',
+            };
             resolve({
               intercepted: true,
-              payload: {
-                ok: false,
-                error: 'beforeunload-blocked',
-                tab_id: tab.tabId,
-                requested_url: url,
-                sent: true,
-                url: currentUrl,
-                answered_by: 'handle_dialog',
-                note: 'The page asked "Leave site?" and an armed browser_handle_dialog answered Stay.',
-              },
+              payload: beforeunloadBlockedPayload,
             });
           }
           return;
@@ -86,22 +89,23 @@ export function createNavigationHandlers(ctx) {
         if (prompt.type === 'beforeunload') {
           if (!leavePage) {
             settled = true;
+            beforeunloadBlockedPayload = {
+              ok: false,
+              error: 'beforeunload-blocked',
+              tab_id: tab.tabId,
+              requested_url: url,
+              sent: true,
+              url: currentUrl,
+              answered_by: 'default_stay',
+              note: 'The page asked "Leave site?" and the answer was Stay (default_stay). Ask the user before calling browser_navigate with leave_page: true.',
+            };
             await transport
               .send('browsingContext.handleUserPrompt', { context: contextId, accept: false })
               .catch(() => {});
             ctx.registry.clearOpenPrompt?.(contextId);
             resolve({
               intercepted: true,
-              payload: {
-                ok: false,
-                error: 'beforeunload-blocked',
-                tab_id: tab.tabId,
-                requested_url: url,
-                sent: true,
-                url: currentUrl,
-                answered_by: 'default_stay',
-                note: 'The page asked "Leave site?" and the answer was Stay (default_stay). Ask the user before calling browser_navigate with leave_page: true.',
-              },
+              payload: beforeunloadBlockedPayload,
             });
             return;
           }
@@ -137,6 +141,23 @@ export function createNavigationHandlers(ctx) {
       ]);
       settled = true;
       return outcome;
+    } catch (err) {
+      if (beforeunloadBlockedPayload || /Beforeunload prompt was rejected/i.test(err?.message || '')) {
+        return {
+          intercepted: true,
+          payload: beforeunloadBlockedPayload || {
+            ok: false,
+            error: 'beforeunload-blocked',
+            tab_id: tab.tabId,
+            requested_url: url,
+            sent: true,
+            url: currentUrl,
+            answered_by: 'default_stay',
+            note: 'The page asked "Leave site?" and the answer was Stay (default_stay). Ask the user before calling browser_navigate with leave_page: true.',
+          },
+        };
+      }
+      throw err;
     } finally {
       offPrompt();
     }
@@ -226,7 +247,7 @@ export function createNavigationHandlers(ctx) {
     async list_tabs({ chatId }) {
       await ctx.ensureSession();
       const tree = await transport.send('browsingContext.getTree', {});
-      ctx.registry.reconcileTree?.(tree?.nodes || []);
+      ctx.registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
       const chat = ctx.registry.getChat?.(chatId);
       const activeTab = ctx.registry.getActiveTabForChat?.(chatId);
       const owned = ctx.registry.listTabsForChat ? ctx.registry.listTabsForChat(chatId) : [];
@@ -244,12 +265,13 @@ export function createNavigationHandlers(ctx) {
 
     async get_new_tab({ chatId }) {
       await ctx.ensureSession();
-      const tab = ctx.registry.getNewTabForChat
+      const res = ctx.registry.getNewTabForChat
         ? ctx.registry.getNewTabForChat(chatId)
         : ctx.registry.getLastCreatedForChat?.(chatId);
 
-      if (!tab) return { error: 'No new tab detected' };
-      if (tab.error) return tab;
+      if (!res) return { error: 'No new tab detected' };
+      if (res.error) return res;
+      const tab = res.tab ?? res;
       return {
         id: tab.tabId ?? tab.id,
         url: tab.url,
@@ -260,7 +282,8 @@ export function createNavigationHandlers(ctx) {
     async switch_tab({ chatId, params }) {
       await ctx.ensureSession();
       const tab = ctx.registry.getByTabId?.(params.tab_id);
-      if (!tab || tab.chatId !== chatId) {
+      const owner = tab?.ownerChatId ?? tab?.chatId;
+      if (!tab || owner !== chatId) {
         throw new Error(`Tab ${params.tab_id} does not belong to this session (${chatId})`);
       }
 
@@ -282,7 +305,8 @@ export function createNavigationHandlers(ctx) {
     async close_tab({ chatId, params }) {
       await ctx.ensureSession();
       const tab = ctx.registry.getByTabId?.(params.tab_id);
-      if (!tab || tab.chatId !== chatId) {
+      const owner = tab?.ownerChatId ?? tab?.chatId;
+      if (!tab || owner !== chatId) {
         throw new Error(`Tab ${params.tab_id} does not belong to this session (${chatId})`);
       }
 
@@ -434,7 +458,7 @@ export function createNavigationHandlers(ctx) {
     async reattach_debugger() {
       try {
         const tree = await transport.send('browsingContext.getTree', {}, 5000);
-        ctx.registry.reconcileTree?.(tree?.nodes || []);
+        ctx.registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
         return { ok: true, recovered: false, reattached: true };
       } catch {
         await transport.close().catch(() => {});

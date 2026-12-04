@@ -190,11 +190,12 @@ export function createZenSessionHost({
 
         const armed = registry?.consumeArmedDialog?.(ev.context);
         if (armed) {
+          const accept = armed.accept ?? (armed.action !== 'dismiss');
           let resolution;
           try {
             await transport.send('browsingContext.handleUserPrompt', {
               context: ev.context,
-              accept: Boolean(armed.accept),
+              accept: Boolean(accept),
               ...(armed.text !== undefined && ev.type === 'prompt' ? { userText: String(armed.text) } : {}),
             });
             registry?.clearOpenPrompt?.(ev.context);
@@ -202,7 +203,7 @@ export function createZenSessionHost({
               ok: true,
               dialog_type: ev.type,
               message: prompt.message,
-              action: armed.accept ? 'accept' : 'dismiss',
+              action: accept ? 'accept' : 'dismiss',
               answered_by: 'armed_handle_dialog',
             };
           } catch (err) {
@@ -267,7 +268,7 @@ export function createZenSessionHost({
     if (subscribedSessionId !== sid) {
       await transport.send('session.subscribe', { events: BIDI_EVENTS });
       const tree = await transport.send('browsingContext.getTree', {});
-      registry.reconcileTree?.(tree?.nodes || []);
+      registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
       subscribedSessionId = sid;
     }
     return sid;
@@ -313,7 +314,7 @@ export function createZenSessionHost({
     if (tab) return tab;
 
     const tree = await transport.send('browsingContext.getTree', {});
-    registry.reconcileTree?.(tree?.nodes || []);
+    registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
     tab = registry.getActiveTabForChat?.(chatId, tabId);
     if (tab) return tab;
 
@@ -328,13 +329,14 @@ export function createZenSessionHost({
       background: true,
       ...(userContext !== 'default' ? { userContext } : {}),
     });
-    tab = registry.registerTab({
-      chatId,
+    const reg = registry.registerTab({
+      ownerChatId: chatId,
       contextId: created.context,
       url: 'about:blank',
       title: '',
       userContext,
     });
+    tab = reg?.tab ?? reg;
     registry.setActiveTab?.(chatId, tab.tabId);
     return tab;
   }
