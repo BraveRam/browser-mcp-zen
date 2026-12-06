@@ -123,6 +123,15 @@ export function findAuthorizedTabForWrite(ownedTabs, spec) {
   return { ok: true, host: match.host, origin: match.url.origin, userContext: match.userContext };
 }
 
+const EXTENSION_SAME_SITE = Object.freeze({
+  none: 'no_restriction',
+  no_restriction: 'no_restriction',
+  lax: 'lax',
+  strict: 'strict',
+  default: 'unspecified',
+  unspecified: 'unspecified',
+});
+
 /**
  * Map Chrome `sameSite` enum (`no_restriction` | `lax` | `strict`) to strict Zen BiDi values.
  * @param {string|undefined} value
@@ -131,4 +140,14 @@ export function findAuthorizedTabForWrite(ownedTabs, spec) {
 export function toBiDiSameSite(value) {
   const key = String(value || 'lax').toLowerCase();
   return BIDI_SAME_SITE[key] ?? 'lax';
+}
+
+/**
+ * Map MCP/BiDi `sameSite` values (`none` | `lax` | `strict`) to WebExtension `cookies.set` values.
+ * @param {string|undefined} value
+ * @returns {'no_restriction'|'lax'|'strict'|'unspecified'}
+ */
+export function toExtensionSameSite(value) {
+  const key = String(value || 'lax').toLowerCase();
+  return EXTENSION_SAME_SITE[key] ?? 'lax';
 }

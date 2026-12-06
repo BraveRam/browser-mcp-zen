@@ -5,6 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { chmodSync, mkdirSync, unlinkSync } from 'node:fs';
 import { defaultBrokerPaths } from '../src/ipc/broker.mjs';
 import { createNativeTransport } from '../src/ipc/native-transport.mjs';
+import { createZenSessionHost } from '../src/zen/session-host.mjs';
+import { createTabRegistry } from '../src/zen/tab-registry.mjs';
+import { PAGE_SCRIPTS } from '../src/zen/page-scripts.mjs';
 
 function serializeError(err) {
   return {
@@ -105,14 +108,27 @@ export async function startNativeHost({
     },
   });
 
+  const sessionHost = createZenSessionHost({
+    transport,
+    registry: createTabRegistry(),
+    scripts: PAGE_SCRIPTS,
+    isolateContainers: process.env.ZEN_ISOLATE_CONTAINERS === '1',
+  });
+
   server = net.createServer((socket) => {
     if (closing) {
       socket.destroy();
       return;
     }
 
-    const client = { socket, chatId: null };
+    const client = { socket, chatId: null, closedChat: false };
     clients.add(client);
+
+    const closeClientChatOnce = async () => {
+      if (client.closedChat || !client.chatId) return;
+      client.closedChat = true;
+      await sessionHost.closeChat(client.chatId).catch(() => {});
+    };
 
     attachNdjsonReader(socket, async (msg) => {
       if (!msg || typeof msg !== 'object') return;
@@ -133,18 +149,26 @@ export async function startNativeHost({
       }
 
       if (op === 'open_chat') {
-        client.chatId = msg.chatId ?? client.chatId;
-        writeNdjson(socket, {
-          id,
-          ok: true,
-          result: { chatId: client.chatId },
-        });
+        try {
+          client.chatId = msg.chatId ?? client.chatId;
+          client.closedChat = false;
+          const result = await sessionHost.openChat(client.chatId, {
+            ownerPid: msg.ownerPid,
+            userContext: msg.userContext,
+          });
+          writeNdjson(socket, { id, ok: true, result });
+        } catch (err) {
+          writeNdjson(socket, { id, ok: false, error: serializeError(err) });
+        }
         return;
       }
 
       if (op === 'call') {
         try {
-          const result = await transport.send(msg.method, msg.params ?? {}, msg.timeoutMs);
+          const targetChatId = msg.chatId ?? client.chatId;
+          const result = targetChatId
+            ? await sessionHost.dispatch(targetChatId, msg.method, msg.params ?? {}, msg.timeoutMs)
+            : await transport.send(msg.method, msg.params ?? {}, msg.timeoutMs);
           writeNdjson(socket, { id, ok: true, result });
         } catch (err) {
           writeNdjson(socket, { id, ok: false, error: serializeError(err) });
@@ -153,8 +177,17 @@ export async function startNativeHost({
       }
 
       if (op === 'close_chat') {
-        client.chatId = null;
-        writeNdjson(socket, { id, ok: true, result: { closed: true } });
+        try {
+          const targetChatId = msg.chatId ?? client.chatId;
+          if (targetChatId && !client.closedChat) {
+            client.closedChat = true;
+            await sessionHost.closeChat(targetChatId);
+          }
+          client.chatId = null;
+          writeNdjson(socket, { id, ok: true, result: { closed: true } });
+        } catch (err) {
+          writeNdjson(socket, { id, ok: false, error: serializeError(err) });
+        }
         return;
       }
 
@@ -167,6 +200,7 @@ export async function startNativeHost({
 
     const onDisconnect = () => {
       clients.delete(client);
+      void closeClientChatOnce();
     };
     socket.on('close', onDisconnect);
     socket.on('error', () => {});

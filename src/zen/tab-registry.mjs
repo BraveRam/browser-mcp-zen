@@ -484,6 +484,7 @@ export function createTabRegistry({
       if (exact) {
         claimed.add(exact.context);
         if (exact.url !== undefined) tab.url = exact.url;
+        if (exact.title !== undefined) tab.title = exact.title;
         if (exact.userContext !== undefined) tab.userContext = exact.userContext;
         if (exact.clientWindow !== undefined) tab.clientWindow = exact.clientWindow;
         matched++;

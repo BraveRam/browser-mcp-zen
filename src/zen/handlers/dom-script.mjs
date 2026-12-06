@@ -2,19 +2,23 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function flattenFrames(nodes, parentId = null, out = []) {
-  for (const node of nodes || []) {
-    out.push({
-      index: out.length,
-      url: node.url || '',
-      frame_id: node.context,
-      parent_frame_id: parentId,
-    });
-    if (Array.isArray(node.children) && node.children.length > 0) {
-      flattenFrames(node.children, node.context, out);
+function mapExtensionFrames(tabId, rawFrames) {
+  return (Array.isArray(rawFrames) ? rawFrames : []).map((f, index) => {
+    const frameId = Number.isInteger(f.frameId) ? f.frameId : 0;
+    const contextId =
+      f.contextId ?? (frameId > 0 ? `${tabId}:${frameId}` : String(tabId));
+    let parentFrameId = null;
+    if (Number.isInteger(f.parentFrameId) && f.parentFrameId >= 0) {
+      parentFrameId =
+        f.parentFrameId > 0 ? `${tabId}:${f.parentFrameId}` : String(tabId);
     }
-  }
-  return out;
+    return {
+      index: f.index ?? index,
+      url: f.url || '',
+      frame_id: contextId,
+      parent_frame_id: parentFrameId,
+    };
+  });
 }
 
 function getAskOrigin(rawUrl) {
@@ -90,15 +94,16 @@ export function createDomScriptHandlers(ctx) {
       const tab = await ctx.getActiveTab(chatId);
       try {
         const value = await ctx.evalScript(tab.contextId, `(${code}\n)`, {
+          world: 'MAIN',
           awaitPromise: true,
           timeoutMs,
         });
-        return { result: value, method: 'bidi-main' };
+        return { result: value, method: 'extension-main' };
       } catch (err) {
         return {
           ok: false,
           error: err?.message || String(err),
-          method: 'bidi-main',
+          method: 'extension-main',
         };
       }
     },
@@ -209,16 +214,17 @@ export function createDomScriptHandlers(ctx) {
 
     async list_frames({ chatId }) {
       const tab = await ctx.getActiveTab(chatId);
-      const tree = await transport.send('browsingContext.getTree', { root: tab.contextId });
-      const frames = flattenFrames(tree?.contexts ?? tree?.nodes ?? []);
-      return { frames };
+      const { tabId } = ctx.parseContextId(tab.contextId);
+      const res = await transport.send('tabs.getFrames', { tabId });
+      return { frames: mapExtensionFrames(tabId, res?.frames) };
     },
 
     async select_frame({ chatId, params, timeoutMs }) {
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId } = ctx.parseContextId(tab.contextId);
       const frameIndex = params.frame_index ?? 0;
-      const tree = await transport.send('browsingContext.getTree', { root: tab.contextId });
-      const frames = flattenFrames(tree?.contexts ?? tree?.nodes ?? []);
+      const res = await transport.send('tabs.getFrames', { tabId });
+      const frames = mapExtensionFrames(tabId, res?.frames);
 
       if (frameIndex < 0 || frameIndex >= frames.length) {
         return {
@@ -231,6 +237,7 @@ export function createDomScriptHandlers(ctx) {
       const code = params.code ?? params.script ?? 'document.body.innerText.slice(0, 5000)';
       try {
         const result = await ctx.evalScript(targetFrame.frame_id, `(${code}\n)`, {
+          world: 'MAIN',
           awaitPromise: true,
           timeoutMs,
         });
@@ -350,6 +357,7 @@ export function createDomScriptHandlers(ctx) {
 
     async solve_captcha({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId, frameId } = ctx.parseContextId(tab.contextId);
       const action = params.action || 'detect';
 
       if (action === 'detect') {
@@ -369,21 +377,14 @@ export function createDomScriptHandlers(ctx) {
         const x = Math.round(anchor.rect.x + 27);
         const y = Math.round(anchor.rect.y + 30);
         await ctx.withInputLock(async () => {
-          await transport.send('browsingContext.activate', { context: tab.contextId });
-          await transport.send('input.performActions', {
-            context: tab.contextId,
-            actions: [
-              {
-                type: 'pointer',
-                id: 'mouse',
-                parameters: { pointerType: 'mouse' },
-                actions: [
-                  { type: 'pointerMove', duration: 0, x, y },
-                  { type: 'pointerDown', button: 0 },
-                  { type: 'pointerUp', button: 0 },
-                ],
-              },
-            ],
+          await transport.send('tabs.activate', { tabId });
+          await transport.send('input.mouse', {
+            tabId,
+            ...(frameId ? { frameId } : {}),
+            mode: 'click',
+            x,
+            y,
+            button: 0,
           });
         });
         await sleep(2500);
@@ -417,26 +418,19 @@ export function createDomScriptHandlers(ctx) {
         const cellSize = (frame.width - 28) / cols;
 
         await ctx.withInputLock(async () => {
-          await transport.send('browsingContext.activate', { context: tab.contextId });
+          await transport.send('tabs.activate', { tabId });
           for (const cell of cells) {
             const col = cell % cols;
             const row = Math.floor(cell / cols);
             const x = Math.round(gridLeft + (col + 0.5) * cellSize);
             const y = Math.round(gridTop + (row + 0.5) * cellSize);
-            await transport.send('input.performActions', {
-              context: tab.contextId,
-              actions: [
-                {
-                  type: 'pointer',
-                  id: 'mouse',
-                  parameters: { pointerType: 'mouse' },
-                  actions: [
-                    { type: 'pointerMove', duration: 0, x, y },
-                    { type: 'pointerDown', button: 0 },
-                    { type: 'pointerUp', button: 0 },
-                  ],
-                },
-              ],
+            await transport.send('input.mouse', {
+              tabId,
+              ...(frameId ? { frameId } : {}),
+              mode: 'click',
+              x,
+              y,
+              button: 0,
             });
           }
         });

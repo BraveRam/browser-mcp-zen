@@ -93,7 +93,7 @@
     return { tabId, frameId };
   }
 
-  function waitForTabLoad(tabId, timeoutMs = DEFAULT_NAV_TIMEOUT_MS, initialUrl = '') {
+  function waitForTabLoad(tabId, timeoutMs = DEFAULT_NAV_TIMEOUT_MS, initialUrl = '', targetUrl = '') {
     return new Promise((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -115,6 +115,7 @@
 
       function onCompleted(details) {
         if (details.tabId !== tabId || details.frameId !== 0) return;
+        if (details.url === 'about:blank' && targetUrl && targetUrl !== 'about:blank') return;
         finish({ ok: true, url: details.url });
       }
 
@@ -256,7 +257,7 @@
       const timeoutMs = Number(params?.timeoutMs) || DEFAULT_NAV_TIMEOUT_MS;
       const loadPromise = params?.wait === 'none'
         ? null
-        : waitForTabLoad(tabId, timeoutMs, beforeTab.url || '');
+        : waitForTabLoad(tabId, timeoutMs, beforeTab.url || '', url);
 
       await browser.tabs.update(tabId, { url });
 

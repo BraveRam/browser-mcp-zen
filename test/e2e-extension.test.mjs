@@ -1,53 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startBrokerDaemon, connectBrokerGateway } from '../src/ipc/broker.mjs';
+import { connectBrokerGateway } from '../src/ipc/broker.mjs';
+import { installZenExtension } from '../bin/install-zen-ext.mjs';
 
 const ZEN_BIN = process.env.ZEN_BIN || '/home/plxor/.local/opt/zen/zen';
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      srv.close(() => resolve(addr.port));
-    });
-  });
-}
-
-async function waitForBiDiReady(port, timeoutMs = 20_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const sock = net.connect(port, '127.0.0.1');
-      await new Promise((resolve, reject) => {
-        sock.once('connect', () => {
-          sock.destroy();
-          resolve();
-        });
-        sock.once('error', reject);
-      });
-      return;
-    } catch {
-      await new Promise((r) => setTimeout(r, 150));
-    }
-  }
-  throw new Error(`Zen BiDi port ${port} did not open within ${timeoutMs}ms`);
-}
 
 function startFixtureServer() {
   const htmlMain = `<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>Zen E2E Fixture</title></head>
+<head><meta charset="utf-8"><title>Zen Extension E2E</title></head>
 <body>
-  <h1 id="heading">Hello Zen BiDi</h1>
+  <h1 id="heading">Hello Zen Extension</h1>
   <p>Fixture body text for extraction.</p>
   <input id="name" type="text" placeholder="Your name" />
   <button id="btn" type="button">Click Me</button>
@@ -61,11 +29,14 @@ function startFixtureServer() {
   <button id="fetchBtn" type="button">Fetch Data</button>
   <div id="netOut"></div>
   <script>
+    window.__webdriverAtLoad = navigator.webdriver;
     let clicks = 0;
-    document.getElementById('btn').addEventListener('click', () => {
-      clicks++;
-      document.getElementById('count').textContent = String(clicks);
-      console.log('btn-clicked:' + clicks);
+    document.getElementById('btn').addEventListener('click', (e) => {
+      if (e.isTrusted) {
+        clicks++;
+        document.getElementById('count').textContent = String(clicks);
+        console.log('btn-clicked:' + clicks);
+      }
     });
     document.getElementById('name').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -97,7 +68,7 @@ function startFixtureServer() {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/api/data') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, from: 'zen-e2e' }));
+      res.end(JSON.stringify({ ok: true, from: 'zen-ext-e2e' }));
       return;
     }
     if (url.pathname === '/page2') {
@@ -117,49 +88,69 @@ function startFixtureServer() {
   });
 }
 
+async function waitForSocketReady(socketPath, timeoutMs = 25_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(socketPath)) {
+      const gw = connectBrokerGateway({ socketPath, chatId: 'health-probe' });
+      try {
+        await gw.call('list_tabs', {}, 5000);
+        await gw.close();
+        return;
+      } catch {
+        await gw.close().catch(() => {});
+      }
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Native host socket ${socketPath} not ready within ${timeoutMs}ms`);
+}
+
 test(
-  'live headless Zen 1.24.3b e2e through BrokerDaemon + 2 concurrent chats',
+  'live headless Zen extension e2e through NativeHost + 2 concurrent chats with navigator.webdriver === false',
   { skip: !existsSync(ZEN_BIN) ? `Zen binary not found at ${ZEN_BIN}` : false, timeout: 60_000 },
   async (t) => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), 'zen-mcp-e2e-'));
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'zen-ext-e2e-'));
+    const fakeHome = join(tmpRoot, 'home');
     const profileDir = join(tmpRoot, 'profile');
-    mkdirSync(profileDir, { recursive: true });
-    const socketPath = join(tmpRoot, 'broker.sock');
+    const nativeManifestDir = join(fakeHome, '.mozilla', 'native-messaging-hosts');
+    const socketPath = join(tmpRoot, 'bmcp-zen.sock');
     const uploadPath = join(tmpRoot, 'sample.txt');
-    writeFileSync(uploadPath, 'hello from zen e2e\n', 'utf8');
+    mkdirSync(profileDir, { recursive: true });
+    mkdirSync(nativeManifestDir, { recursive: true });
+    writeFileSync(uploadPath, 'hello from zen extension e2e\n', 'utf8');
 
-    const port = await getFreePort();
     const { server: httpSrv, baseUrl } = await startFixtureServer();
+    installZenExtension({ profileDir, nativeManifestDir });
 
     const zenProc = spawn(
       ZEN_BIN,
-      ['--headless', '--no-remote', '--profile', profileDir, `--remote-debugging-port=${port}`, 'about:blank'],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      ['--headless', '--no-remote', '--profile', profileDir, 'about:blank'],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, HOME: fakeHome, ZEN_SOCKET_PATH: socketPath },
+      },
     );
 
-    let broker = null;
     let gwA = null;
     let gwB = null;
 
     t.after(async () => {
       await gwA?.close().catch(() => {});
       await gwB?.close().catch(() => {});
-      await broker?.close().catch(() => {});
       if (zenProc.exitCode === null) {
         zenProc.kill('SIGTERM');
-        await new Promise((r) => setTimeout(r, 300));
+        await new Promise((r) => setTimeout(r, 400));
         if (zenProc.exitCode === null) zenProc.kill('SIGKILL');
       }
       await new Promise((r) => httpSrv.close(r));
       rmSync(tmpRoot, { recursive: true, force: true });
     });
 
-    await waitForBiDiReady(port);
-    const bidiUrl = `ws://127.0.0.1:${port}/session`;
+    await waitForSocketReady(socketPath);
 
-    broker = await startBrokerDaemon({ bidiUrl, socketPath, idleGraceMs: 5000 });
-    gwA = await connectBrokerGateway({ bidiUrl, socketPath, chatId: 'chat-alpha', label: 'alpha' });
-    gwB = await connectBrokerGateway({ bidiUrl, socketPath, chatId: 'chat-beta', label: 'beta' });
+    gwA = connectBrokerGateway({ socketPath, chatId: 'chat-alpha' });
+    gwB = connectBrokerGateway({ socketPath, chatId: 'chat-beta' });
 
     // 1. Navigate two concurrent chats & verify tab isolation.
     const [navA, navB] = await Promise.all([
@@ -175,23 +166,28 @@ test(
     assert.equal(listB.tabs.length, 1);
     assert.notEqual(listA.tabs[0].id, listB.tabs[0].id);
 
-    // 2. Read page content.
-    const content = await gwA.call('get_page_content', { format: 'text' });
-    assert.match(content.content, /Hello Zen BiDi/);
+    // 2. Verify navigator.webdriver === false and read page content.
+    const wdCheck = await gwA.call('execute_script', {
+      code: '({ wd: navigator.webdriver, atLoad: window.__webdriverAtLoad })',
+    });
+    assert.deepEqual(wdCheck.result, { wd: false, atLoad: false });
 
-    // 3. Fill + press Enter key + click + select option.
+    const content = await gwA.call('get_page_content', { format: 'text' });
+    assert.match(content.content, /Hello Zen Extension/);
+
+    // 3. Fill + press Enter + trusted click + select option.
     const fillRes = await gwA.call('fill', { selector: '#name', value: 'Plxor' });
-    assert.equal(fillRes.ok, true);
+    assert.equal(fillRes.ok, true, JSON.stringify(fillRes));
     assert.equal(fillRes.actual, 'Plxor');
 
     const keyRes = await gwA.call('press_key', { key: 'Enter', selector: '#name' });
-    assert.equal(keyRes.ok, true);
+    assert.equal(keyRes.ok, true, JSON.stringify(keyRes));
 
     const clickRes = await gwA.call('click', { selector: '#btn' });
-    assert.equal(clickRes.ok, true);
+    assert.equal(clickRes.ok, true, JSON.stringify(clickRes));
 
     const selRes = await gwA.call('select_option', { selector: '#sel', value: 'beta' });
-    assert.equal(selRes.ok, true);
+    assert.equal(selRes.ok, true, JSON.stringify(selRes));
 
     // 4. Execute script & read console logs.
     const evalRes = await gwA.call('execute_script', {
@@ -210,15 +206,15 @@ test(
 
     // 6. Set & get cookies scoped to 127.0.0.1.
     const setCk = await gwA.call('set_cookies', {
-      cookies: [{ name: 'zen_test', value: 'ok123', url: `${baseUrl}/` }],
+      cookies: [{ name: 'zen_ext_test', value: 'ok456', url: `${baseUrl}/` }],
     });
-    assert.equal(setCk.results[0].ok, true);
+    assert.equal(setCk.results[0].ok, true, JSON.stringify(setCk));
     const getCk = await gwA.call('get_cookies', { domain: '127.0.0.1' });
-    assert.ok(getCk.cookies.some((c) => c.name === 'zen_test' && c.value === 'ok123'));
+    assert.ok(getCk.cookies.some((c) => c.name === 'zen_ext_test' && c.value === 'ok456'));
 
-    // 7. File upload via input.setFiles.
+    // 7. File upload via zenMcpInput.setInputFiles.
     const upRes = await gwA.call('upload_file', { selector: '#fileInput', files: [uploadPath] });
-    assert.equal(upRes.ok, true);
+    assert.equal(upRes.ok, true, JSON.stringify(upRes));
     assert.deepEqual(upRes.attached, ['sample.txt']);
 
     // 8. Network capture via wait_for_network.
@@ -229,7 +225,7 @@ test(
     assert.equal(netRes.ok, true, JSON.stringify(netRes));
     assert.ok(netRes.url.includes('/api/data'));
     assert.equal(netRes.status, 200);
-    assert.match(String(netRes.body), /zen-e2e/);
+    assert.match(String(netRes.body), /zen-ext-e2e/);
 
     // 9. Dialog handling (armed alert + beforeunload leave_page).
     const armRes = await gwA.call('handle_dialog', { action: 'accept' });
@@ -240,6 +236,7 @@ test(
     const blockedNav = await gwA.call('navigate', { url: `${baseUrl}/page2` });
     assert.equal(blockedNav.error, 'beforeunload-blocked', JSON.stringify(blockedNav));
     assert.equal(blockedNav.answered_by, 'default_stay');
+
     const leftNav = await gwA.call('navigate', { url: `${baseUrl}/page2`, leave_page: true });
     assert.equal(leftNav.url, `${baseUrl}/page2`);
 

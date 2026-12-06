@@ -182,6 +182,20 @@ export function defaultNativeManifestDir() {
 export function detectDefaultZenProfile() {
   const candidates = [join(os.homedir(), '.config', 'zen'), join(os.homedir(), '.zen')];
   for (const base of candidates) {
+    for (const file of ['installs.ini', 'profiles.ini']) {
+      const p = join(base, file);
+      if (!existsSync(p)) continue;
+      const raw = readFileSync(p, 'utf8');
+      for (const sec of raw.split(/\r?\n(?=\[)/)) {
+        if (!sec.startsWith('[Install')) continue;
+        const m = sec.match(/^Default=(.+)$/m);
+        if (m) {
+          const val = m[1].trim();
+          const candidate = val.startsWith('/') ? val : join(base, val);
+          if (existsSync(candidate)) return candidate;
+        }
+      }
+    }
     const iniPath = join(base, 'profiles.ini');
     if (!existsSync(iniPath)) continue;
     const raw = readFileSync(iniPath, 'utf8');

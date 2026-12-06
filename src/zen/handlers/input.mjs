@@ -1,43 +1,3 @@
-const KEY_MAP = Object.freeze({
-  Enter: '\uE007',
-  Return: '\uE007',
-  Tab: '\uE004',
-  Escape: '\uE00C',
-  Esc: '\uE00C',
-  Backspace: '\uE003',
-  Delete: '\uE017',
-  Insert: '\uE016',
-  Home: '\uE011',
-  End: '\uE010',
-  PageUp: '\uE00E',
-  PageDown: '\uE00F',
-  ArrowLeft: '\uE012',
-  ArrowUp: '\uE013',
-  ArrowRight: '\uE014',
-  ArrowDown: '\uE015',
-  Space: ' ',
-  ' ': ' ',
-  F1: '\uE031',
-  F2: '\uE032',
-  F3: '\uE033',
-  F4: '\uE034',
-  F5: '\uE035',
-  F6: '\uE036',
-  F7: '\uE037',
-  F8: '\uE038',
-  F9: '\uE039',
-  F10: '\uE03A',
-  F11: '\uE03B',
-  F12: '\uE03C',
-});
-
-const MODIFIER_MAP = Object.freeze([
-  ['ctrl', '\uE009'],
-  ['shift', '\uE008'],
-  ['alt', '\uE00A'],
-  ['meta', '\uE03D'],
-]);
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -48,8 +8,9 @@ function normalizeFilesParam(params) {
   return single ? [single] : [];
 }
 
-function parsePngDimensions(base64) {
+function parsePngDimensions(dataUrl) {
   try {
+    const base64 = String(dataUrl || '').replace(/^data:image\/\w+;base64,/, '');
     const buf = Buffer.from(base64, 'base64');
     if (buf.length < 24 || buf.toString('ascii', 12, 16) !== 'IHDR') return null;
     return {
@@ -61,46 +22,14 @@ function parsePngDimensions(base64) {
   }
 }
 
-function toBiDiKeyValue(rawKey) {
-  if (Object.hasOwn(KEY_MAP, rawKey)) return KEY_MAP[rawKey];
-  return String(rawKey);
-}
-
-function pointerActionSteps(mode, x, y, duration) {
-  const rx = Math.round(x);
-  const ry = Math.round(y);
-  if (mode === 'hover') {
-    return [
-      { type: 'pointerMove', duration: 0, x: rx, y: ry },
-      { type: 'pause', duration: Number(duration) || 500 },
-    ];
-  }
-  if (mode === 'double_click') {
-    return [
-      { type: 'pointerMove', duration: 0, x: rx, y: ry },
-      { type: 'pointerDown', button: 0 },
-      { type: 'pointerUp', button: 0 },
-      { type: 'pause', duration: 40 },
-      { type: 'pointerDown', button: 0 },
-      { type: 'pointerUp', button: 0 },
-    ];
-  }
-  const button = mode === 'right_click' ? 2 : 0;
-  return [
-    { type: 'pointerMove', duration: 0, x: rx, y: ry },
-    { type: 'pointerDown', button },
-    { type: 'pointerUp', button },
-  ];
-}
-
 function interpretPointerGuard(guard, actionLabel) {
   if (!guard) {
-    return { ok: true, method: 'bidi', landed: null, maybe_landed: true };
+    return { ok: true, method: 'extension', landed: null, maybe_landed: true };
   }
   if (guard.covered || guard.blocked) {
     return {
       ok: false,
-      method: 'bidi',
+      method: 'extension',
       error: 'covered',
       covered_by: guard.covered_by || guard.blocked,
       landed: false,
@@ -108,16 +37,25 @@ function interpretPointerGuard(guard, actionLabel) {
     };
   }
   if (guard.landed === true || guard.detached === true) {
-    return { ok: true, method: 'bidi', landed: true };
+    return { ok: true, method: 'extension', landed: true };
   }
   if (guard.landed === false) {
-    return { ok: false, method: 'bidi', landed: false, error: `${actionLabel}-not-delivered` };
+    return { ok: false, method: 'extension', landed: false, error: `${actionLabel}-not-delivered` };
   }
-  return { ok: true, method: 'bidi', landed: null, maybe_landed: true };
+  return { ok: true, method: 'extension', landed: null, maybe_landed: true };
 }
 
-function formatFileUploadResult(guard, files, extra) {
+function formatFileUploadResult(guard, setRes, files, extra) {
   if (!guard) {
+    const attached = Array.isArray(setRes?.names) ? setRes.names : [];
+    if (attached.length > 0) {
+      return {
+        ok: true,
+        ...extra,
+        attached,
+        ...(attached.length !== files.length ? { differs: true } : {}),
+      };
+    }
     return {
       ok: true,
       ...extra,
@@ -138,6 +76,15 @@ function formatFileUploadResult(guard, files, extra) {
     };
   }
   if (attached.length === 0) {
+    const fallbackNames = Array.isArray(setRes?.names) ? setRes.names : [];
+    if (fallbackNames.length > 0 && seen.length === 0) {
+      return {
+        ok: true,
+        ...extra,
+        attached: fallbackNames,
+        ...(fallbackNames.length !== files.length ? { differs: true } : {}),
+      };
+    }
     return { ok: false, ...extra, error: 'file-not-attached' };
   }
   return {
@@ -163,6 +110,7 @@ export function createInputHandlers(ctx) {
   }
 
   async function dispatchPointer(contextId, x, y, mode, allowInner = false, duration = 500) {
+    const { tabId, frameId } = ctx.parseContextId(contextId);
     const guardTypes =
       mode === 'hover'
         ? ['mouseover', 'mousemove']
@@ -173,15 +121,17 @@ export function createInputHandlers(ctx) {
             : ['click'];
 
     return ctx.withInputLock(async () => {
-      await transport.send('browsingContext.activate', { context: contextId });
+      await transport.send('tabs.activate', { tabId });
       if (ctx.scripts.armPointerGuard) {
         const armed = await ctx
-          .callPageScript(contextId, ctx.scripts.armPointerGuard, [x, y, guardTypes, allowInner], { sandbox: 'bmcp' })
+          .callPageScript(contextId, ctx.scripts.armPointerGuard, [x, y, guardTypes, allowInner], {
+            sandbox: 'bmcp',
+          })
           .catch(() => null);
         if (armed?.covered || armed?.blocked) {
           return {
             ok: false,
-            method: 'bidi',
+            method: 'extension',
             error: 'covered',
             covered_by: armed.covered_by || armed.blocked,
             landed: false,
@@ -189,20 +139,20 @@ export function createInputHandlers(ctx) {
         }
       }
 
-      await transport.send('input.performActions', {
-        context: contextId,
-        actions: [
-          {
-            type: 'pointer',
-            id: 'mouse',
-            parameters: { pointerType: 'mouse' },
-            actions: pointerActionSteps(mode, x, y, duration),
-          },
-        ],
+      await transport.send('input.mouse', {
+        tabId,
+        ...(frameId ? { frameId } : {}),
+        mode,
+        x,
+        y,
+        button: mode === 'right_click' ? 2 : 0,
+        ...(mode === 'hover' ? { duration: Number(duration) || 500 } : {}),
       });
 
       const guard = ctx.scripts.readPointerGuard
-        ? await ctx.callPageScript(contextId, ctx.scripts.readPointerGuard, [x, y], { sandbox: 'bmcp' }).catch(() => null)
+        ? await ctx
+            .callPageScript(contextId, ctx.scripts.readPointerGuard, [x, y], { sandbox: 'bmcp' })
+            .catch(() => null)
         : { landed: true };
       return interpretPointerGuard(guard, mode.replace('_', '-'));
     });
@@ -256,42 +206,43 @@ export function createInputHandlers(ctx) {
     };
   }
 
-  async function typeStringViaActions(contextId, text) {
-    const actions = [];
-    for (const ch of String(text)) {
-      actions.push({ type: 'keyDown', value: ch }, { type: 'keyUp', value: ch });
-    }
-    if (!actions.length) return;
-    await transport.send('input.performActions', {
-      context: contextId,
-      actions: [{ type: 'key', id: 'kbd', actions }],
+  async function typeText(contextId, text) {
+    const value = String(text ?? '');
+    if (!value) return;
+    const { tabId, frameId } = ctx.parseContextId(contextId);
+    await transport.send('input.key', {
+      tabId,
+      ...(frameId ? { frameId } : {}),
+      text: value,
     });
-    await transport.send('input.releaseActions', { context: contextId }).catch(() => {});
+    await transport.send('input.releaseModifiers', { tabId }).catch(() => {});
   }
 
   async function pressKeyImpl(contextId, params) {
-    const mapped = toBiDiKeyValue(params.key);
-    const activeMods = MODIFIER_MAP.filter(([flag]) => Boolean(params[flag])).map(([, code]) => code);
-    const actions = [
-      ...activeMods.map((value) => ({ type: 'keyDown', value })),
-      { type: 'keyDown', value: mapped },
-      { type: 'keyUp', value: mapped },
-      ...[...activeMods].reverse().map((value) => ({ type: 'keyUp', value })),
-    ];
+    const { tabId, frameId } = ctx.parseContextId(contextId);
+    const modifiers = {};
+    for (const flag of ['ctrl', 'shift', 'alt', 'meta']) {
+      if (params[flag]) modifiers[flag] = true;
+    }
+    const hasMods = Object.keys(modifiers).length > 0;
 
     return ctx.withInputLock(async () => {
-      await transport.send('browsingContext.activate', { context: contextId });
+      await transport.send('tabs.activate', { tabId });
       if (ctx.scripts.armKeyGuard) {
-        await ctx.callPageScript(contextId, ctx.scripts.armKeyGuard, [params.key], { sandbox: 'bmcp' }).catch(() => null);
+        await ctx
+          .callPageScript(contextId, ctx.scripts.armKeyGuard, [params.key], { sandbox: 'bmcp' })
+          .catch(() => null);
       }
 
       try {
-        await transport.send('input.performActions', {
-          context: contextId,
-          actions: [{ type: 'key', id: 'kbd', actions }],
+        await transport.send('input.key', {
+          tabId,
+          ...(frameId ? { frameId } : {}),
+          key: String(params.key),
+          ...(hasMods ? { modifiers } : {}),
         });
       } finally {
-        await transport.send('input.releaseActions', { context: contextId }).catch(() => {});
+        await transport.send('input.releaseModifiers', { tabId }).catch(() => {});
       }
 
       const guard = ctx.scripts.readKeyGuard
@@ -308,23 +259,31 @@ export function createInputHandlers(ctx) {
     });
   }
 
-  async function setFilesOnSharedId(contextId, selectorForGuard, sharedId, files, extra) {
-    if (ctx.scripts.armFileChangeGuard) {
-      await ctx
+  async function setFilesViaExtension(contextId, selectorForGuard, targetSpec, files, extra) {
+    const { tabId, frameId } = ctx.parseContextId(contextId);
+    let armed = null;
+    if (selectorForGuard && ctx.scripts.armFileChangeGuard) {
+      armed = await ctx
         .callPageScript(contextId, ctx.scripts.armFileChangeGuard, [selectorForGuard], { sandbox: 'bmcp' })
         .catch(() => null);
     }
-    await transport.send('input.setFiles', {
-      context: contextId,
-      element: { sharedId },
+
+    const setRes = await transport.send('input.setFiles', {
+      tabId,
+      ...(targetSpec.frameId ? { frameId: targetSpec.frameId } : frameId ? { frameId } : {}),
+      ...(targetSpec.token ? { token: targetSpec.token } : {}),
+      ...(targetSpec.selector ? { selector: targetSpec.selector } : {}),
+      ...(targetSpec.containerSelector ? { containerSelector: targetSpec.containerSelector } : {}),
       files,
     });
-    const guard = ctx.scripts.readFileChangeGuard
-      ? await ctx
-          .callPageScript(contextId, ctx.scripts.readFileChangeGuard, [selectorForGuard], { sandbox: 'bmcp' })
-          .catch(() => null)
-      : { attached: files };
-    return formatFileUploadResult(guard, files, extra);
+
+    const guard =
+      armed?.armed && ctx.scripts.readFileChangeGuard
+        ? await ctx
+            .callPageScript(contextId, ctx.scripts.readFileChangeGuard, [selectorForGuard], { sandbox: 'bmcp' })
+            .catch(() => null)
+        : null;
+    return formatFileUploadResult(guard, setRes, files, extra);
   }
 
   return {
@@ -338,18 +297,16 @@ export function createInputHandlers(ctx) {
         return { ok: false, error: 'x and y (numbers, CSS pixels in viewport) are required' };
       }
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId, frameId } = ctx.parseContextId(tab.contextId);
       await ctx.withInputLock(async () => {
-        await transport.send('browsingContext.activate', { context: tab.contextId });
-        await transport.send('input.performActions', {
-          context: tab.contextId,
-          actions: [
-            {
-              type: 'pointer',
-              id: 'mouse',
-              parameters: { pointerType: 'mouse' },
-              actions: pointerActionSteps('click', params.x, params.y),
-            },
-          ],
+        await transport.send('tabs.activate', { tabId });
+        await transport.send('input.mouse', {
+          tabId,
+          ...(frameId ? { frameId } : {}),
+          mode: 'click',
+          x: params.x,
+          y: params.y,
+          button: 0,
         });
       });
       return { ok: true, clicked_at: { x: params.x, y: params.y }, landed: true };
@@ -384,7 +341,7 @@ export function createInputHandlers(ctx) {
         const clicked = await dispatchPointer(tab.contextId, pt.x, pt.y, 'click');
         if (!clicked.ok) return clicked;
         await ctx.withInputLock(async () => {
-          await typeStringViaActions(tab.contextId, expected);
+          await typeText(tab.contextId, expected);
         });
         const actual = await ctx
           .evalScript(
@@ -392,25 +349,25 @@ export function createInputHandlers(ctx) {
             '(() => { const a = document.activeElement; return a && "value" in a ? String(a.value) : null; })()',
           )
           .catch(() => null);
-        if (actual == null) return { ok: true, method: 'bidi', unknown: true };
+        if (actual == null) return { ok: true, method: 'extension', unknown: true };
         if (actual === '' && expected !== '') {
-          return { ok: false, method: 'bidi', error: 'field-is-empty', value: actual, actual };
+          return { ok: false, method: 'extension', error: 'field-is-empty', value: actual, actual };
         }
-        if (actual === expected) return { ok: true, method: 'bidi', value: actual, actual };
-        return { ok: true, method: 'bidi', differs: true, value: actual, actual };
+        if (actual === expected) return { ok: true, method: 'extension', value: actual, actual };
+        return { ok: true, method: 'extension', differs: true, value: actual, actual };
       }
 
       const fillFn = ctx.scripts.fillElementValue || ctx.scripts.fillInputElement;
       const res = await ctx.callPageScript(tab.contextId, fillFn, [params.selector, expected], { sandbox: 'bmcp' });
       if (!res || res.ok === false || res.found === false) {
-        return { ok: false, error: res?.error || `Element not found: ${params.selector}`, method: 'bidi' };
+        return { ok: false, error: res?.error || `Element not found: ${params.selector}`, method: 'extension' };
       }
-      if (res.disabled) return { ok: false, error: 'field-disabled', method: 'bidi' };
-      if (res.readonly) return { ok: false, error: 'field-readonly', method: 'bidi' };
+      if (res.disabled) return { ok: false, error: 'field-disabled', method: 'extension' };
+      if (res.readonly) return { ok: false, error: 'field-readonly', method: 'extension' };
 
       const actual = res.actual ?? res.value;
       if (actual === '' && expected !== '') {
-        return { ok: false, error: 'field-is-empty', value: actual, actual, method: 'bidi' };
+        return { ok: false, error: 'field-is-empty', value: actual, actual, method: 'extension' };
       }
       if (res.differs) {
         return {
@@ -419,17 +376,18 @@ export function createInputHandlers(ctx) {
           actual,
           differs: true,
           ...(res.unchanged ? { unchanged: true } : {}),
-          method: 'bidi',
+          method: 'extension',
         };
       }
       if (res.framework_did_not_hear || res.frameworkHeard === false) {
-        return { ok: true, value: actual, actual, framework_did_not_hear: true, method: 'bidi' };
+        return { ok: true, value: actual, actual, framework_did_not_hear: true, method: 'extension' };
       }
-      return { ok: true, value: actual, actual, method: 'bidi' };
+      return { ok: true, value: actual, actual, method: 'extension' };
     },
 
     async scroll({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId, frameId } = ctx.parseContextId(tab.contextId);
       if (params.selector) {
         const target = await resolveTarget(tab.contextId, params.selector, { scrollIntoView: true });
         if (!target?.found) return { ok: false, error: `Element not found: ${params.selector}` };
@@ -445,19 +403,14 @@ export function createInputHandlers(ctx) {
       let wheelErr = null;
       try {
         await ctx.withInputLock(async () => {
-          await transport.send('browsingContext.activate', { context: tab.contextId });
-          // Zen headless applies 2x wheel delta; halve requested delta and verify actual scrollY/scrollX.
-          const deltaX = dx === 0 ? 0 : Math.trunc(dx / 2) || Math.sign(dx);
-          const deltaY = dy === 0 ? 0 : Math.trunc(dy / 2) || Math.sign(dy);
-          await transport.send('input.performActions', {
-            context: tab.contextId,
-            actions: [
-              {
-                type: 'wheel',
-                id: 'wheel',
-                actions: [{ type: 'scroll', x: 10, y: 10, deltaX, deltaY }],
-              },
-            ],
+          await transport.send('tabs.activate', { tabId });
+          await transport.send('input.wheel', {
+            tabId,
+            ...(frameId ? { frameId } : {}),
+            x: 10,
+            y: 10,
+            deltaX: dx,
+            deltaY: dy,
           });
         });
       } catch (err) {
@@ -596,7 +549,7 @@ export function createInputHandlers(ctx) {
 
         const query = String(val).slice(0, Math.min(queryChars, String(val).length));
         await ctx.withInputLock(async () => {
-          await typeStringViaActions(tab.contextId, query);
+          await typeText(tab.contextId, query);
         });
 
         const deadline = Date.now() + waitMs;
@@ -649,7 +602,7 @@ export function createInputHandlers(ctx) {
           const pt = target.center || { x: target.x, y: target.y };
           await dispatchPointer(tab.contextId, pt.x, pt.y, 'click');
           await ctx.withInputLock(async () => {
-            await typeStringViaActions(tab.contextId, res.formattedDate);
+            await typeText(tab.contextId, res.formattedDate);
           });
         }
         const readBack = await ctx
@@ -676,19 +629,15 @@ export function createInputHandlers(ctx) {
       const tab = await ctx.getActiveTab(chatId);
       const selector = params.selector || 'input[type="file"]';
 
-      const findFn = ctx.scripts.findElementForInput || ctx.scripts.resolveElementRef;
-      const nodeRef = await ctx.callPageScript(
-        tab.contextId,
-        findFn,
-        [selector],
-        { resultOwnership: 'root' },
-      );
-      const sharedId = nodeRef?.sharedId;
-      if (!sharedId) {
-        return { ok: false, found: false, error: `File input not found: ${selector}` };
+      try {
+        return await setFilesViaExtension(tab.contextId, selector, { selector }, files, { files });
+      } catch (err) {
+        const msg = err?.message || String(err);
+        if (/not found/i.test(msg)) {
+          return { ok: false, found: false, error: `File input not found: ${selector}` };
+        }
+        throw err;
       }
-
-      return setFilesOnSharedId(tab.contextId, selector, sharedId, files, { files });
     },
 
     async drop_file({ chatId, params }) {
@@ -696,6 +645,7 @@ export function createInputHandlers(ctx) {
       if (!files.length) return { ok: false, error: 'files or file required' };
 
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId } = ctx.parseContextId(tab.contextId);
       const selector = params.selector || 'body';
 
       const inspected = await ctx
@@ -704,16 +654,19 @@ export function createInputHandlers(ctx) {
 
       const inspectedSel = inspected?.found ? inspected.input?.selector : inspected?.selector;
       if (inspectedSel) {
-        const findFn = ctx.scripts.findElementForInput || ctx.scripts.resolveElementRef;
-        const nodeRef = await ctx
-          .callPageScript(tab.contextId, findFn, [inspectedSel], { resultOwnership: 'root' })
-          .catch(() => null);
-        if (nodeRef?.sharedId) {
-          return setFilesOnSharedId(tab.contextId, inspectedSel, nodeRef.sharedId, files, {
-            method: 'hidden-input',
-            files,
-          });
-        }
+        return setFilesViaExtension(tab.contextId, inspectedSel, { selector: inspectedSel }, files, {
+          method: 'hidden-input',
+          files,
+        });
+      }
+      if (inspected?.found) {
+        return setFilesViaExtension(
+          tab.contextId,
+          null,
+          { containerSelector: selector === 'body' ? undefined : selector },
+          files,
+          { method: 'hidden-input', files },
+        );
       }
 
       const timeout = Number(params.timeout) || 10_000;
@@ -736,15 +689,19 @@ export function createInputHandlers(ctx) {
         });
       });
 
+      await transport.send('input.armFilePicker', { tabId, timeoutMs: timeout });
       const pt = target.center || { x: target.x, y: target.y };
       await dispatchPointer(tab.contextId, pt.x, pt.y, 'click');
       const opened = await dialogPromise;
 
-      if (opened?.element?.sharedId) {
-        return setFilesOnSharedId(tab.contextId, selector, opened.element.sharedId, files, {
-          method: 'file-chooser',
+      if (opened?.token) {
+        return setFilesViaExtension(
+          tab.contextId,
+          null,
+          { token: opened.token, frameId: opened.frameId },
           files,
-        });
+          { method: 'file-chooser', files },
+        );
       }
 
       return {
@@ -756,17 +713,22 @@ export function createInputHandlers(ctx) {
 
     async screenshot({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId } = ctx.parseContextId(tab.contextId);
       if (params?.bring_to_front) {
-        await transport.send('browsingContext.activate', { context: tab.contextId }).catch(() => {});
+        await transport.send('tabs.activate', { tabId, bringToFront: true }).catch(() => {});
       }
-      const shot = await transport.send('browsingContext.captureScreenshot', { context: tab.contextId });
+      const shot = await transport.send('tabs.capture', { tabId });
+      const dataUrl =
+        shot?.dataUrl ||
+        shot?.image ||
+        (shot?.data ? `data:image/png;base64,${shot.data}` : '');
       const metrics = await ctx
         .callPageScript(tab.contextId, ctx.scripts.getViewportMetrics, [], { sandbox: 'bmcp' })
         .catch(() => null);
-      const dims = parsePngDimensions(shot.data || '');
+      const dims = parsePngDimensions(dataUrl);
 
       return {
-        image: `data:image/png;base64,${shot.data}`,
+        image: dataUrl,
         viewport: {
           css_width: metrics?.css_width ?? null,
           css_height: metrics?.css_height ?? null,

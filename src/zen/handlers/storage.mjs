@@ -2,7 +2,7 @@ import {
   findAuthorizedTabsForRead,
   findAuthorizedTabForWrite,
   normalizeDomain,
-  toBiDiSameSite,
+  toExtensionSameSite,
 } from '../../security/cookie-policy.mjs';
 
 function isAllowedFetchUrl(rawUrl) {
@@ -54,9 +54,8 @@ export function createStorageHandlers(ctx) {
 
       const deduped = new Map();
       for (const [userContext, sites] of sitesByUserContext) {
-        const res = await transport.send('storage.getCookies', {
-          partition: { type: 'storageKey', userContext },
-        });
+        const storeId = userContext && userContext !== 'default' ? userContext : undefined;
+        const res = await transport.send('cookies.get', storeId ? { storeId } : {});
         for (const cookie of res?.cookies || []) {
           const cd = normalizeDomain(cookie.domain);
           if (!domainRelated(cd, auth.domain)) continue;
@@ -105,21 +104,34 @@ export function createStorageHandlers(ctx) {
           continue;
         }
 
+        const storeId = auth.userContext && auth.userContext !== 'default' ? auth.userContext : undefined;
+        const targetUrl = c.url || auth.origin;
+        const secure =
+          c.secure !== undefined ? Boolean(c.secure) : String(targetUrl || '').startsWith('https://');
+        const exp = c.expirationDate ?? c.expiry;
+
         try {
-          await transport.send('storage.setCookie', {
-            cookie: {
-              name: String(c.name),
-              value: { type: 'string', value: String(c.value ?? '') },
-              domain: c.domain || auth.host,
-              path: c.path || '/',
-              secure: c.secure !== false,
-              httpOnly: Boolean(c.httpOnly),
-              sameSite: toBiDiSameSite(c.sameSite),
-              ...(c.expiry != null ? { expiry: c.expiry } : {}),
-            },
-            partition: { type: 'context', context: targetTab.contextId },
+          const res = await transport.send('cookies.set', {
+            ...(storeId ? { storeId } : {}),
+            url: targetUrl,
+            name: String(c.name),
+            value: String(c.value ?? ''),
+            ...(c.domain ? { domain: c.domain } : c.url ? {} : { domain: auth.host }),
+            path: c.path || '/',
+            secure,
+            httpOnly: Boolean(c.httpOnly),
+            sameSite: toExtensionSameSite(c.sameSite),
+            ...(exp != null ? { expirationDate: exp } : {}),
           });
-          results.push({ ok: true, name: c.name });
+          if (res?.ok === false) {
+            results.push({
+              ok: false,
+              name: c.name,
+              error: res?.results?.[0]?.error || 'cookie-set-failed',
+            });
+          } else {
+            results.push({ ok: true, name: c.name });
+          }
         } catch (err) {
           results.push({ ok: false, name: c.name, error: err?.message || String(err) });
         }

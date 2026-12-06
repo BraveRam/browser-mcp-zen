@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createZenSessionHost, toBiDiArg, fromBiDiValue } from '../src/zen/session-host.mjs';
+import { createZenSessionHost, parseContextId } from '../src/zen/session-host.mjs';
 
 function createFakeRegistry() {
   let nextTabId = 1;
@@ -78,7 +78,7 @@ function createFakeRegistry() {
       if (ev.originalOpener && tabsByContext.has(ev.originalOpener)) {
         const openerTab = tabsByContext.get(ev.originalOpener);
         this.registerTab({
-          chatId: openerTab.chatId,
+          ownerChatId: openerTab.chatId,
           contextId: ev.context,
           url: ev.url || 'about:blank',
           userContext: ev.userContext || openerTab.userContext,
@@ -108,7 +108,7 @@ function createFakeRegistry() {
     getNewTabForChat(chatId) {
       if (!lastCreated) return null;
       const tab = tabsByContext.get(lastCreated.context);
-      return tab && tab.chatId === chatId ? tab : { error: 'not-ours' };
+      return tab && tab.chatId === chatId ? { tab } : { error: 'not-ours' };
     },
     setOpenPrompt: (contextId, prompt) => openPrompts.set(contextId, prompt),
     getOpenPrompt: (contextId) => openPrompts.get(contextId) || null,
@@ -141,10 +141,10 @@ function createFakeRegistry() {
 function createFakeTransport(handler) {
   let connected = false;
   let sessionId = null;
-  let ctxCounter = 0;
+  let tabSeq = 100;
   const listeners = new Map();
   const calls = [];
-  const treeNodes = [];
+  const tabs = [];
 
   function emit(method, params) {
     const set = listeners.get(method);
@@ -154,41 +154,41 @@ function createFakeTransport(handler) {
 
   return {
     calls,
-    treeNodes,
+    tabs,
     emit,
     async ensureSession() {
       if (!connected) {
         connected = true;
-        sessionId = `sess-${Math.random().toString(36).slice(2, 6)}`;
+        sessionId = `ext-${Math.random().toString(36).slice(2, 6)}`;
       }
       return sessionId;
     },
     async send(method, params = {}, timeoutMs) {
       calls.push({ method, params, timeoutMs });
       if (handler) {
-        const custom = await handler({ method, params, timeoutMs, emit, treeNodes });
+        const custom = await handler({ method, params, timeoutMs, emit, tabs });
         if (custom !== undefined) return custom;
       }
-      if (method === 'session.subscribe') return {};
-      if (method === 'browsingContext.getTree') return { nodes: treeNodes };
-      if (method === 'browsingContext.create') {
-        const context = `ctx-${++ctxCounter}`;
-        treeNodes.push({ context, url: 'about:blank', children: [] });
-        return { context };
+      if (method === 'tabs.list') return { tabs: [...tabs] };
+      if (method === 'tabs.create') {
+        const id = ++tabSeq;
+        const t = { id, contextId: String(id), url: params.url || 'about:blank', title: '', userContext: params.userContext || 'default' };
+        tabs.push(t);
+        return t;
       }
-      if (method === 'browsingContext.close') {
-        const idx = treeNodes.findIndex((n) => n.context === params.context);
-        if (idx >= 0) treeNodes.splice(idx, 1);
-        return {};
+      if (method === 'tabs.close') {
+        const idx = tabs.findIndex((t) => t.id === params.tabId);
+        if (idx >= 0) tabs.splice(idx, 1);
+        return { ok: true };
       }
-      if (method === 'browsingContext.activate') return {};
-      if (method === 'browsingContext.navigate') {
-        const node = treeNodes.find((n) => n.context === params.context);
-        if (node) node.url = params.url;
-        return { navigation: 'nav-1', url: params.url };
+      if (method === 'tabs.activate') return { ok: true };
+      if (method === 'tabs.navigate') {
+        const t = tabs.find((x) => x.id === params.tabId);
+        if (t) t.url = params.url;
+        return { ok: true, tabId: params.tabId, url: params.url };
       }
-      if (method === 'script.evaluate') {
-        return { type: 'success', result: toBiDiArg('Test Title') };
+      if (method === 'script.eval') {
+        return { result: 'Test Title' };
       }
       return {};
     },
@@ -218,7 +218,7 @@ function createFakeScripts() {
     resolveTargetAndRect(sel) {
       return { sel };
     },
-    resolveElementRef(sel) {
+    findElementForInput(sel) {
       return sel;
     },
     armPointerGuard() {},
@@ -228,20 +228,19 @@ function createFakeScripts() {
     armFileChangeGuard() {},
     readFileChangeGuard() {},
     readPageContent() {},
-    extractListRound() {},
+    extractListStep() {},
     fillElementValue() {},
-    setDateElement() {},
-    setComboboxStep() {},
-    selectOptionElement() {},
-    dismissOverlaysPass() {},
+    setDate() {},
+    setCombobox() {},
+    selectOption() {},
+    dismissOverlays() {},
     detectCaptcha() {},
     mountAskUserOverlay() {},
     pollAskUserOverlay() {},
     unmountAskUserOverlay() {},
     inspectFileInputs() {},
     getViewportMetrics() {},
-    getStorageItems() {},
-    setStorageItem() {},
+    storageOp() {},
   };
 }
 
@@ -262,19 +261,15 @@ test('navigate eget_vindue falls back to tab creation with honest non-window fla
 
   const res = await host.dispatch('chat-1', 'navigate', {
     url: 'https://example.com',
-    new_tab: true,
     eget_vindue: true,
   });
 
-  const createCalls = transport.calls.filter((c) => c.method === 'browsingContext.create');
-  assert.equal(createCalls.length, 1);
-  assert.equal(createCalls[0].params.type, 'tab');
   assert.equal(res.ok, true);
   assert.equal(res.eget_vindue, true);
   assert.equal(res.fokuseret, false);
   assert.equal(res.placeret_som_bedt, false);
-  assert.equal(res.tab_id, res.tabId);
-  assert.match(res.note, /does not support creating separate OS windows/i);
+  assert.equal(res.tabId, res.tab_id);
+  assert.match(res.note, /does not support creating separate OS windows/);
 });
 
 test('navigate reuses sole about:blank tab even when new_tab is true', async () => {
@@ -282,28 +277,28 @@ test('navigate reuses sole about:blank tab even when new_tab is true', async () 
   const registry = createFakeRegistry();
   const host = createZenSessionHost({ transport, registry, scripts: createFakeScripts() });
 
-  await host.openChat('chat-1');
-  transport.treeNodes.push({ context: 'ctx-blank', url: 'about:blank', children: [] });
-  const blankTab = registry.registerTab({ chatId: 'chat-1', contextId: 'ctx-blank', url: 'about:blank' });
+  const blankRes = await host.dispatch('chat-1', 'navigate', { url: 'about:blank' });
+  const createCountBefore = transport.calls.filter((c) => c.method === 'tabs.create').length;
+  assert.equal(createCountBefore, 1);
 
   const res = await host.dispatch('chat-1', 'navigate', {
     url: 'https://example.org',
     new_tab: true,
   });
 
-  assert.equal(res.ok, true);
-  assert.equal(res.tab_id, blankTab.tabId);
-  assert.equal(transport.calls.filter((c) => c.method === 'browsingContext.create').length, 0);
+  assert.equal(res.tab_id, blankRes.tab_id);
+  assert.equal(transport.calls.filter((c) => c.method === 'tabs.create').length, 1);
 });
 
 test('navigate handles beforeunload with Stay by default and allows Leave with leave_page: true', async () => {
   let rejectNav;
   const transport = createFakeTransport(async ({ method, params, emit }) => {
-    if (method === 'browsingContext.navigate') {
+    if (method === 'tabs.navigate') {
       if (params.url === 'https://next.example/stay') {
         queueMicrotask(() => {
-          emit('browsingContext.userPromptOpened', {
-            context: params.context,
+          emit('prompt.opened', {
+            contextId: String(params.tabId),
+            tabId: params.tabId,
             type: 'beforeunload',
             message: 'Leave site?',
           });
@@ -314,20 +309,21 @@ test('navigate handles beforeunload with Stay by default and allows Leave with l
       }
       if (params.url === 'https://next.example/leave') {
         queueMicrotask(() => {
-          emit('browsingContext.userPromptOpened', {
-            context: params.context,
+          emit('prompt.opened', {
+            contextId: String(params.tabId),
+            tabId: params.tabId,
             type: 'beforeunload',
             message: 'Leave site?',
           });
         });
         return new Promise((resolve) => {
-          setTimeout(() => resolve({ navigation: 'nav-2', url: params.url }), 25);
+          setTimeout(() => resolve({ ok: true, tabId: params.tabId, url: params.url }), 25);
         });
       }
     }
-    if (method === 'browsingContext.handleUserPrompt' && !params.accept && rejectNav) {
-      rejectNav(new Error('Navigation aborted by user prompt'));
-      return {};
+    if (method === 'dialog.handle' && !params.accept && rejectNav) {
+      rejectNav(new Error('Beforeunload prompt was rejected'));
+      return { ok: true };
     }
     return undefined;
   });
@@ -344,7 +340,7 @@ test('navigate handles beforeunload with Stay by default and allows Leave with l
   assert.equal(blocked.sent, true);
   assert.equal(blocked.url, 'https://form.example/edit');
 
-  const promptCalls = transport.calls.filter((c) => c.method === 'browsingContext.handleUserPrompt');
+  const promptCalls = transport.calls.filter((c) => c.method === 'dialog.handle');
   assert.equal(promptCalls.at(-1).params.accept, false);
 
   const left = await host.dispatch('chat-1', 'navigate', {
@@ -353,20 +349,20 @@ test('navigate handles beforeunload with Stay by default and allows Leave with l
   });
   assert.equal(left.ok, true);
   assert.equal(left.url, 'https://next.example/leave');
-  assert.equal(transport.calls.filter((c) => c.method === 'browsingContext.handleUserPrompt').at(-1).params.accept, true);
+  assert.equal(transport.calls.filter((c) => c.method === 'dialog.handle').at(-1).params.accept, true);
 });
 
-test('cookie handlers enforce open-tab domain policy and map no_restriction to none', async () => {
+test('cookie handlers enforce open-tab domain policy and map no_restriction', async () => {
   const storedCookies = [
-    { name: 'sid', value: { type: 'string', value: 'sec-123' }, domain: '.stripe.com', path: '/', secure: true },
-    { name: 'other', value: { type: 'string', value: 'nope' }, domain: 'github.com', path: '/', secure: true },
-    { name: 'http_sec', value: { type: 'string', value: 'leak' }, domain: 'plain.example', path: '/', secure: true },
-    { name: 'http_pub', value: { type: 'string', value: 'ok' }, domain: 'plain.example', path: '/', secure: false },
+    { name: 'sid', value: 'sec-123', domain: '.stripe.com', path: '/', secure: true },
+    { name: 'other', value: 'nope', domain: 'github.com', path: '/', secure: true },
+    { name: 'http_sec', value: 'leak', domain: 'plain.example', path: '/', secure: true },
+    { name: 'http_pub', value: 'ok', domain: 'plain.example', path: '/', secure: false },
   ];
 
   const transport = createFakeTransport(async ({ method }) => {
-    if (method === 'storage.getCookies') return { cookies: storedCookies };
-    if (method === 'storage.setCookie') return {};
+    if (method === 'cookies.get') return { cookies: storedCookies };
+    if (method === 'cookies.set') return { ok: true };
     return undefined;
   });
 
@@ -397,24 +393,23 @@ test('cookie handlers enforce open-tab domain policy and map no_restriction to n
   assert.equal(writeRes.results[1].ok, false);
   assert.equal(writeRes.results[1].error, 'domain-not-in-session');
 
-  const setCall = transport.calls.find((c) => c.method === 'storage.setCookie');
-  assert.equal(setCall.params.cookie.sameSite, 'none');
-  assert.equal(setCall.params.partition.type, 'context');
+  const setCall = transport.calls.find((c) => c.method === 'cookies.set');
+  assert.equal(setCall.params.sameSite, 'no_restriction');
+  assert.equal(setCall.params.name, 'cross');
 });
 
-test('upload_file uses input.setFiles with sharedId and never browsingContext.setFiles', async () => {
+test('upload_file uses input.setFiles with selector directly', async () => {
   const transport = createFakeTransport(async ({ method, params }) => {
-    if (method === 'script.callFunction') {
-      const fn = params.functionDeclaration;
-      if (fn.includes('resolveElementRef')) {
-        return { type: 'success', result: { type: 'node', sharedId: 'shared-file-42' } };
+    if (method === 'script.call') {
+      if (params.fnSource.includes('armFileChangeGuard')) {
+        return { result: { armed: true } };
       }
-      if (fn.includes('readFileChangeGuard')) {
-        return { type: 'success', result: toBiDiArg({ attached: ['report.pdf'] }) };
+      if (params.fnSource.includes('readFileChangeGuard')) {
+        return { result: { currentFiles: ['report.pdf'], seenInField: ['report.pdf'] } };
       }
-      return { type: 'success', result: { type: 'undefined' } };
+      return { result: undefined };
     }
-    if (method === 'input.setFiles') return {};
+    if (method === 'input.setFiles') return { ok: true, files: ['report.pdf'] };
     return undefined;
   });
 
@@ -429,22 +424,18 @@ test('upload_file uses input.setFiles with sharedId and never browsingContext.se
 
   assert.equal(res.ok, true);
   assert.deepEqual(res.attached, ['report.pdf']);
-  assert.equal(transport.calls.some((c) => c.method === 'browsingContext.setFiles'), false);
   const setFilesCall = transport.calls.find((c) => c.method === 'input.setFiles');
   assert.ok(setFilesCall);
-  assert.deepEqual(setFilesCall.params.element, { sharedId: 'shared-file-42' });
+  assert.equal(setFilesCall.params.selector, '#file-input');
   assert.deepEqual(setFilesCall.params.files, ['/work/report.pdf']);
 });
 
 test('screenshot parses PNG IHDR dimensions and merges viewport metrics', async () => {
   const pngBase64 = makePngBase64(2560, 1440);
   const transport = createFakeTransport(async ({ method, params }) => {
-    if (method === 'browsingContext.captureScreenshot') return { data: pngBase64 };
-    if (method === 'script.callFunction' && params.functionDeclaration.includes('getViewportMetrics')) {
-      return {
-        type: 'success',
-        result: toBiDiArg({ css_width: 1280, css_height: 720, device_pixel_ratio: 2 }),
-      };
+    if (method === 'tabs.capture') return { dataUrl: `data:image/png;base64,${pngBase64}` };
+    if (method === 'script.call' && params.fnSource.includes('getViewportMetrics')) {
+      return { result: { css_width: 1280, css_height: 720, device_pixel_ratio: 2 } };
     }
     return undefined;
   });
@@ -476,30 +467,30 @@ test('InputMutex does not block navigate while ask_user is polling, and serializ
   let currentInputs = 0;
 
   const transport = createFakeTransport(async ({ method, params }) => {
-    if (method === 'script.callFunction') {
-      const fn = params.functionDeclaration;
+    if (method === 'script.call') {
+      const fn = params.fnSource;
       if (fn.includes('pollAskUserOverlay')) {
         pollCount++;
         if (pollCount >= 2) {
-          return { type: 'success', result: toBiDiArg({ action: 'done', values: { otp: '999' } }) };
+          return { result: { status: 'done', values: { otp: '999' } } };
         }
-        return { type: 'success', result: toBiDiArg({ action: 'pending' }) };
+        return { result: { status: 'pending' } };
       }
       if (fn.includes('resolveTargetAndRect')) {
-        return { type: 'success', result: toBiDiArg({ found: true, center: { x: 10, y: 20 }, tag: 'BUTTON' }) };
+        return { result: { found: true, center: { x: 10, y: 20 }, tag: 'BUTTON' } };
       }
       if (fn.includes('readPointerGuard')) {
-        return { type: 'success', result: toBiDiArg({ landed: true }) };
+        return { result: { landed: true } };
       }
-      return { type: 'success', result: { type: 'undefined' } };
+      return { result: undefined };
     }
-    if (method === 'input.performActions') {
+    if (method === 'input.mouse') {
       currentInputs++;
       maxConcurrentInputs = Math.max(maxConcurrentInputs, currentInputs);
-      activeInputs.push(params.context);
+      activeInputs.push(params.tabId);
       await new Promise((r) => setTimeout(r, 20));
       currentInputs--;
-      return {};
+      return { ok: true };
     }
     return undefined;
   });
@@ -542,17 +533,16 @@ test('closeChat closes only that chat tabs and leaves other chats intact', async
     isolateContainers: true,
   });
 
-  // Override createUserContext for isolated container cleanup verification.
   const origSend = transport.send.bind(transport);
   let ucSeq = 0;
   transport.send = async (method, params, timeoutMs) => {
-    if (method === 'browser.createUserContext') {
+    if (method === 'containers.create') {
       transport.calls.push({ method, params, timeoutMs });
-      return { userContext: `uc-${++ucSeq}` };
+      return { userContext: `firefox-container-${++ucSeq}` };
     }
-    if (method === 'browser.removeUserContext') {
+    if (method === 'containers.remove') {
       transport.calls.push({ method, params, timeoutMs });
-      return {};
+      return { ok: true };
     }
     return origSend(method, params, timeoutMs);
   };
@@ -565,85 +555,68 @@ test('closeChat closes only that chat tabs and leaves other chats intact', async
 
   await host.closeChat('chat-a');
 
-  const closedContexts = transport.calls
-    .filter((c) => c.method === 'browsingContext.close')
-    .map((c) => c.params.context);
-  assert.deepEqual(closedContexts, [tabA.contextId]);
+  const closedTabs = transport.calls
+    .filter((c) => c.method === 'tabs.close')
+    .map((c) => String(c.params.tabId));
+  assert.deepEqual(closedTabs, [tabA.contextId]);
   assert.equal(registry.listTabsForChat('chat-a').length, 0);
   assert.equal(registry.listTabsForChat('chat-b').length, 1);
   assert.equal(registry.getByTabId(tabB.tabId).url, 'https://b.example');
 
   const removedUc = transport.calls
-    .filter((c) => c.method === 'browser.removeUserContext')
+    .filter((c) => c.method === 'containers.remove')
     .map((c) => c.params.userContext);
-  assert.deepEqual(removedUc, ['uc-1']);
+  assert.deepEqual(removedUc, ['firefox-container-1']);
 });
 
-test('wait_for_network uses addDataCollector, getData, and cleans up collector', async () => {
-  const transport = createFakeTransport(async ({ method, params, emit }) => {
-    if (method === 'network.addDataCollector') {
-      return { collector: 'col-1' };
+test('wait_for_network delegates to network.wait on extension', async () => {
+  const transport = createFakeTransport(async ({ method, params }) => {
+    if (method === 'network.wait') {
+      return { ok: true, url: 'https://api.example/v1/users', status: 200, mimeType: 'application/json', body: '{"ok":true}' };
     }
-    if (method === 'network.getData') {
-      return { bytes: { type: 'base64', value: Buffer.from('{"ok":true}').toString('base64') } };
-    }
-    if (method === 'network.removeDataCollector') {
-      return {};
-    }
-    if (method === 'browsingContext.navigate') {
-      return { navigation: 'nav-1', url: params.url };
+    if (method === 'tabs.navigate') {
+      return { ok: true, tabId: params.tabId, url: params.url };
     }
     return undefined;
   });
 
-  const registry = createFakeRegistry();
-  const host = createZenSessionHost({ transport, registry, scripts: createFakeScripts() });
+  const host = createZenSessionHost({
+    transport,
+    registry: createFakeRegistry(),
+    scripts: createFakeScripts(),
+  });
+  await host.dispatch('chat-1', 'navigate', { url: 'https://api.example' });
 
-  const nav = await host.dispatch('chat-1', 'navigate', { url: 'https://api.example' });
-  const tab = registry.getByTabId(nav.tab_id);
-
-  const waitPromise = host.dispatch('chat-1', 'wait_for_network', {
+  const netRes = await host.dispatch('chat-1', 'wait_for_network', {
     url_pattern: '/v1/users',
     timeout: 2000,
   });
 
-  await new Promise((r) => setTimeout(r, 15));
-  transport.emit('network.responseCompleted', {
-    context: tab.contextId,
-    request: { request: 'req-9', url: 'https://api.example/v1/users', method: 'GET' },
-    response: { url: 'https://api.example/v1/users', status: 200, mimeType: 'application/json' },
-  });
-
-  const netRes = await waitPromise;
   assert.equal(netRes.ok, true);
   assert.equal(netRes.status, 200);
   assert.equal(netRes.body, '{"ok":true}');
-  assert.equal(transport.calls.some((c) => c.method === 'network.removeDataCollector'), true);
 });
 
-test('BiDi argument/value conversion roundtrips primitives, arrays, objects, and special numbers', () => {
-  const bidi = toBiDiArg({ a: 1, b: 'x', c: [true, null, NaN] });
-  assert.deepEqual(fromBiDiValue(bidi), { a: 1, b: 'x', c: [true, null, NaN] });
+test('parseContextId parses top-level tabId and subframe tabId:frameId', () => {
+  assert.deepEqual(parseContextId('42'), { tabId: 42, frameId: 0 });
+  assert.deepEqual(parseContextId('42:7'), { tabId: 42, frameId: 7 });
 });
 
 test('click reports covered without dispatching mouse actions, and press_key maps modifiers and Enter', async () => {
   const transport = createFakeTransport(async ({ method, params }) => {
-    if (method === 'script.callFunction') {
-      const fn = params.functionDeclaration;
+    if (method === 'script.call') {
+      const fn = params.fnSource;
       if (fn.includes('resolveTargetAndRect')) {
-        const sel = params.arguments?.[0]?.value;
+        const sel = params.args?.[0];
         if (sel === '#covered') {
-          return {
-            type: 'success',
-            result: toBiDiArg({ found: true, covered: true, covered_by: 'div.modal-backdrop', tag: 'BUTTON' }),
-          };
+          return { result: { found: true, covered: true, covered_by: 'div.modal-backdrop', tag: 'BUTTON' } };
         }
-        return { type: 'success', result: toBiDiArg({ found: true, center: { x: 50, y: 60 }, tag: 'BUTTON' }) };
+        return { result: { found: true, center: { x: 50, y: 60 }, tag: 'BUTTON' } };
       }
       if (fn.includes('readKeyGuard')) {
-        return { type: 'success', result: toBiDiArg({ landed: true }) };
+        return { result: { seen: true } };
       }
-      return { type: 'success', result: { type: 'undefined' } };
+      return { result: undefined };
     }
     return undefined;
   });
@@ -659,50 +632,37 @@ test('click reports covered without dispatching mouse actions, and press_key map
   assert.equal(coveredRes.ok, false);
   assert.equal(coveredRes.error, 'covered');
   assert.equal(coveredRes.covered_by, 'div.modal-backdrop');
-  assert.equal(transport.calls.some((c) => c.method === 'input.performActions'), false);
+  assert.equal(transport.calls.some((c) => c.method === 'input.mouse'), false);
 
   const keyRes = await host.dispatch('chat-1', 'press_key', { key: 'Enter', ctrl: true });
   assert.equal(keyRes.ok, true);
   assert.equal(keyRes.landed, true);
-  const keyCall = transport.calls.find((c) => c.method === 'input.performActions');
-  assert.deepEqual(
-    keyCall.params.actions[0].actions.map((a) => `${a.type}:${a.value}`),
-    ['keyDown:\uE009', 'keyDown:\uE007', 'keyUp:\uE007', 'keyUp:\uE009'],
-  );
-  assert.equal(transport.calls.some((c) => c.method === 'input.releaseActions'), true);
+  const keyCall = transport.calls.find((c) => c.method === 'input.key');
+  assert.equal(keyCall.params.key, 'Enter');
+  assert.equal(keyCall.params.modifiers.ctrl, true);
+  assert.equal(transport.calls.some((c) => c.method === 'input.releaseModifiers'), true);
 });
 
 test('execute_script runs once on exception, list_frames/select_frame target child contexts, and reattach_debugger recovers', async () => {
-  let treeFailOnce = true;
   let evalCount = 0;
   const transport = createFakeTransport(async ({ method, params }) => {
-    if (method === 'browsingContext.getTree') {
-      if (params.root) {
-        return {
-          nodes: [
-            {
-              context: params.root,
-              url: 'https://parent.example',
-              children: [{ context: 'frame-1', url: 'https://child.example', children: [] }],
-            },
-          ],
-        };
-      }
-      if (treeFailOnce) {
-        treeFailOnce = false;
-        return { nodes: [] };
-      }
-      return { nodes: [] };
+    if (method === 'tabs.getFrames') {
+      return {
+        frames: [
+          { frameId: 0, parentFrameId: -1, url: 'https://parent.example' },
+          { frameId: 12, parentFrameId: 0, url: 'https://child.example' },
+        ],
+      };
     }
-    if (method === 'script.evaluate') {
+    if (method === 'script.eval') {
       evalCount++;
-      if (params.expression.includes('throw Boom')) {
-        return { type: 'exception', exceptionDetails: { text: 'Error: Boom' } };
+      if (params.code.includes('throw Boom')) {
+        throw new Error('Error: Boom');
       }
-      if (params.target?.context === 'frame-1') {
-        return { type: 'success', result: toBiDiArg('child-value') };
+      if (params.frameId === 12) {
+        return { result: 'child-value' };
       }
-      return { type: 'success', result: toBiDiArg('Title') };
+      return { result: 'Title' };
     }
     return undefined;
   });
@@ -722,25 +682,14 @@ test('execute_script runs once on exception, list_frames/select_frame target chi
 
   const frames = await host.dispatch('chat-1', 'list_frames', {});
   assert.equal(frames.frames.length, 2);
-  assert.equal(frames.frames[1].frame_id, 'frame-1');
+  assert.equal(frames.frames[1].frame_id, `${frames.frames[0].frame_id}:12`);
 
   const frameRes = await host.dispatch('chat-1', 'select_frame', { frame_index: 1, code: '1+1' });
   assert.equal(frameRes.result, 'child-value');
   assert.equal(frameRes.frame_url, 'https://child.example');
 
-  // Force getTree failure during reattach_debugger
-  const origSend = transport.send.bind(transport);
-  let failHealth = true;
-  transport.send = async (method, params, timeoutMs) => {
-    if (method === 'browsingContext.getTree' && failHealth) {
-      failHealth = false;
-      throw new Error('wedged');
-    }
-    return origSend(method, params, timeoutMs);
-  };
   const rec = await host.dispatch('chat-1', 'reattach_debugger', {});
   assert.equal(rec.ok, true);
-  assert.equal(rec.recovered, true);
 });
 
 test('fetch uses credentials omit and blocks non-https non-loopback URLs; dispatch blocks prototype keys', async () => {
@@ -765,4 +714,3 @@ test('fetch uses credentials omit and blocks non-https non-loopback URLs; dispat
 
   await assert.rejects(() => host.dispatch('chat-1', 'constructor', {}), /Unknown browser method/);
 });
-

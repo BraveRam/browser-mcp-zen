@@ -425,9 +425,9 @@ export function connectBrokerGateway({
   ownerPid = process.ppid,
   userContext,
   idleGraceMs = 5000,
-  spawnBroker = defaultSpawnBroker,
+  spawnBroker = null,
 } = {}) {
-  const defaults = defaultBrokerPaths(bidiUrl ?? 'ws://127.0.0.1:9222/session');
+  const defaults = defaultBrokerPaths(bidiUrl);
   const resolvedSocketPath = socketPath ?? defaults.socketPath;
   const resolvedLockPath = lockPath ?? defaults.lockPath;
 
@@ -468,6 +468,12 @@ export function connectBrokerGateway({
     } catch (err) {
       if (err?.code !== 'ENOENT' && err?.code !== 'ECONNREFUSED') {
         throw err;
+      }
+      if (!spawnBroker) {
+        throw new BiDiSessionError(
+          'connection-closed',
+          `Zen is not running or the browser-mcp-zen extension is not connected (${resolvedSocketPath}). Open Mozilla Zen with browser-mcp-zen installed.`,
+        );
       }
     }
 

@@ -1,23 +1,41 @@
 const EGET_VINDUE_NOTE =
-  'Zen BiDi does not support creating separate OS windows; opened tab in active window instead.';
+  'Zen does not support creating separate OS windows via MCP; opened tab in active window instead.';
+
+function makeBeforeUnloadPayload(tabId, requestedUrl, currentUrl, answeredBy) {
+  const note =
+    answeredBy === 'handle_dialog'
+      ? 'The page asked "Leave site?" and an armed browser_handle_dialog answered Stay.'
+      : 'The page asked "Leave site?" and the answer was Stay (default_stay). Ask the user before calling browser_navigate with leave_page: true.';
+  return {
+    ok: false,
+    error: 'beforeunload-blocked',
+    tab_id: tabId,
+    requested_url: requestedUrl,
+    sent: true,
+    url: currentUrl,
+    answered_by: answeredBy,
+    note,
+  };
+}
 
 /**
- * Navigation, tab lifecycle, dialog handling, network wait, and BiDi session recovery handlers.
+ * Navigation, tab lifecycle, dialog handling, network wait, and session recovery handlers.
  */
 export function createNavigationHandlers(ctx) {
   const { transport } = ctx;
 
   async function createOwnedTab(chatId, userContext) {
-    const created = await transport.send('browsingContext.create', {
-      type: 'tab',
-      background: true,
-      ...(userContext && userContext !== 'default' ? { userContext } : {}),
+    const uc = userContext && userContext !== 'default' ? userContext : undefined;
+    const created = await transport.send('tabs.create', {
+      url: 'about:blank',
+      active: false,
+      ...(uc ? { userContext: uc } : {}),
     });
     const reg = ctx.registry.registerTab({
       ownerChatId: chatId,
-      contextId: created.context,
-      url: 'about:blank',
-      title: '',
+      contextId: created.contextId ?? String(created.id ?? created.tabId),
+      url: created.url || 'about:blank',
+      title: created.title || '',
       userContext: userContext || 'default',
     });
     const tab = reg?.tab ?? reg;
@@ -47,19 +65,46 @@ export function createNavigationHandlers(ctx) {
 
   async function raceNavigateWithPrompts(tab, url, params, timeoutMs) {
     const contextId = tab.contextId;
+    const { tabId } = ctx.parseContextId(contextId);
     const currentUrl = tab.url || 'about:blank';
     const leavePage = params.leave_page === true;
 
     let offPrompt = () => {};
+    let offNavigated = () => {};
+    let leaveTimer = null;
     let settled = false;
+    let beforeunloadAccepted = false;
     let beforeunloadBlockedPayload = null;
+    let resolveLeaveNav = () => {};
+    let rejectLeaveNav = () => {};
 
-    const navPromise = transport.send(
-      'browsingContext.navigate',
-      { context: contextId, url, wait: 'complete' },
-      timeoutMs,
-    );
-    navPromise.catch(() => {});
+    const leaveNavPromise = new Promise((resolve, reject) => {
+      resolveLeaveNav = resolve;
+      rejectLeaveNav = reject;
+    });
+    leaveNavPromise.catch(() => {});
+
+    offNavigated = transport.onEvent('tab.navigated', (ev) => {
+      if (settled || !beforeunloadAccepted) return;
+      if (ev?.tabId !== tabId || (ev?.frameId && ev.frameId > 0)) return;
+      settled = true;
+      resolveLeaveNav({
+        intercepted: false,
+        res: { ok: true, url: ev.url || url, title: ev.title || '' },
+      });
+    });
+
+    function armLeaveTimer() {
+      if (leaveTimer) return;
+      const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30_000;
+      leaveTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          rejectLeaveNav(new Error('Timed out waiting for navigation after leaving page'));
+        }
+      }, waitMs);
+      leaveTimer.unref?.();
+    }
 
     const promptInterrupt = new Promise((resolve) => {
       offPrompt = ctx.waitPromptOpened(contextId, async (prompt) => {
@@ -68,20 +113,11 @@ export function createNavigationHandlers(ctx) {
         if (prompt.armedResolution) {
           if (prompt.armedResolution.action === 'dismiss' && prompt.type === 'beforeunload') {
             settled = true;
-            beforeunloadBlockedPayload = {
-              ok: false,
-              error: 'beforeunload-blocked',
-              tab_id: tab.tabId,
-              requested_url: url,
-              sent: true,
-              url: currentUrl,
-              answered_by: 'handle_dialog',
-              note: 'The page asked "Leave site?" and an armed browser_handle_dialog answered Stay.',
-            };
-            resolve({
-              intercepted: true,
-              payload: beforeunloadBlockedPayload,
-            });
+            beforeunloadBlockedPayload = makeBeforeUnloadPayload(tab.tabId, url, currentUrl, 'handle_dialog');
+            resolve({ intercepted: true, payload: beforeunloadBlockedPayload });
+          } else if (prompt.armedResolution.action === 'accept' && prompt.type === 'beforeunload') {
+            beforeunloadAccepted = true;
+            armLeaveTimer();
           }
           return;
         }
@@ -89,30 +125,16 @@ export function createNavigationHandlers(ctx) {
         if (prompt.type === 'beforeunload') {
           if (!leavePage) {
             settled = true;
-            beforeunloadBlockedPayload = {
-              ok: false,
-              error: 'beforeunload-blocked',
-              tab_id: tab.tabId,
-              requested_url: url,
-              sent: true,
-              url: currentUrl,
-              answered_by: 'default_stay',
-              note: 'The page asked "Leave site?" and the answer was Stay (default_stay). Ask the user before calling browser_navigate with leave_page: true.',
-            };
-            await transport
-              .send('browsingContext.handleUserPrompt', { context: contextId, accept: false })
-              .catch(() => {});
+            beforeunloadBlockedPayload = makeBeforeUnloadPayload(tab.tabId, url, currentUrl, 'default_stay');
+            await transport.send('dialog.handle', { tabId, accept: false }).catch(() => {});
             ctx.registry.clearOpenPrompt?.(contextId);
-            resolve({
-              intercepted: true,
-              payload: beforeunloadBlockedPayload,
-            });
+            resolve({ intercepted: true, payload: beforeunloadBlockedPayload });
             return;
           }
 
-          await transport
-            .send('browsingContext.handleUserPrompt', { context: contextId, accept: true })
-            .catch(() => {});
+          beforeunloadAccepted = true;
+          armLeaveTimer();
+          await transport.send('dialog.handle', { tabId, accept: true }).catch(() => {});
           ctx.registry.clearOpenPrompt?.(contextId);
           return;
         }
@@ -134,32 +156,75 @@ export function createNavigationHandlers(ctx) {
       });
     });
 
-    try {
-      const outcome = await Promise.race([
-        navPromise.then((res) => ({ intercepted: false, res })),
-        promptInterrupt,
-      ]);
-      settled = true;
-      return outcome;
-    } catch (err) {
-      if (beforeunloadBlockedPayload || /Beforeunload prompt was rejected/i.test(err?.message || '')) {
+    const navPromise = transport.send('tabs.navigate', { tabId, url, timeoutMs }, timeoutMs);
+    navPromise.catch(() => {});
+
+    const navOutcomePromise = navPromise.then(async (res) => {
+      if (res && res.ok === false) {
+        if (res.error === 'dialog-open') {
+          // Let synchronous/queued prompt.opened listeners run first.
+          await Promise.resolve();
+          if (settled || beforeunloadAccepted) {
+            return leaveNavPromise;
+          }
+          if (res.dialogType === 'beforeunload') {
+            if (!leavePage) {
+              settled = true;
+              beforeunloadBlockedPayload = makeBeforeUnloadPayload(tab.tabId, url, currentUrl, 'default_stay');
+              await transport.send('dialog.handle', { tabId, accept: false }).catch(() => {});
+              ctx.registry.clearOpenPrompt?.(contextId);
+              return { intercepted: true, payload: beforeunloadBlockedPayload };
+            }
+            beforeunloadAccepted = true;
+            armLeaveTimer();
+            await transport.send('dialog.handle', { tabId, accept: true }).catch(() => {});
+            ctx.registry.clearOpenPrompt?.(contextId);
+            return leaveNavPromise;
+          }
+          settled = true;
+          return {
+            intercepted: true,
+            payload: {
+              ok: false,
+              error: 'dialog-open',
+              sent: true,
+              tab_id: tab.tabId,
+              requested_url: url,
+              dialog_type: res.dialogType || 'alert',
+              message: res.message || '',
+              note: 'The address was sent, and the page opened a dialog. Answer it with browser_handle_dialog.',
+            },
+          };
+        }
+
         return {
           intercepted: true,
-          payload: beforeunloadBlockedPayload || {
+          payload: {
             ok: false,
-            error: 'beforeunload-blocked',
+            error: res.error === 'tab-closed' ? 'tab-closed' : 'navigation-failed',
+            sent: true,
             tab_id: tab.tabId,
             requested_url: url,
-            sent: true,
-            url: currentUrl,
-            answered_by: 'default_stay',
-            note: 'The page asked "Leave site?" and the answer was Stay (default_stay). Ask the user before calling browser_navigate with leave_page: true.',
+            detail: res.error || 'navigation-failed',
           },
         };
       }
+      return { intercepted: false, res };
+    });
+
+    try {
+      const outcome = await Promise.race([navOutcomePromise, promptInterrupt, leaveNavPromise]);
+      settled = true;
+      return outcome;
+    } catch (err) {
+      if (beforeunloadBlockedPayload) {
+        return { intercepted: true, payload: beforeunloadBlockedPayload };
+      }
       throw err;
     } finally {
+      if (leaveTimer) clearTimeout(leaveTimer);
       offPrompt();
+      offNavigated();
     }
   }
 
@@ -218,13 +283,17 @@ export function createNavigationHandlers(ctx) {
         if (outcome.intercepted) return outcome.payload;
 
         const finalUrl = outcome.res?.url || url;
-        const title = await ctx.evalScript(tab.contextId, 'document.title').catch(() => '');
-        ctx.registry.onContextNavigated?.(tab.contextId, finalUrl, typeof title === 'string' ? title : '');
+        let title = outcome.res?.title;
+        if (!title) {
+          title = await ctx.evalScript(tab.contextId, 'document.title').catch(() => '');
+        }
+        const safeTitle = typeof title === 'string' ? title : '';
+        ctx.registry.onContextNavigated?.(tab.contextId, finalUrl, safeTitle);
         ctx.registry.setActiveTab?.(chatId, tab.tabId);
 
         const base = {
           ok: true,
-          title: typeof title === 'string' ? title : '',
+          title: safeTitle,
           url: finalUrl,
           tab_id: tab.tabId,
           session: sessionLabel,
@@ -246,8 +315,8 @@ export function createNavigationHandlers(ctx) {
 
     async list_tabs({ chatId }) {
       await ctx.ensureSession();
-      const tree = await transport.send('browsingContext.getTree', {});
-      ctx.registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
+      const res = await transport.send('tabs.list', {});
+      ctx.registry.reconcileTree?.(ctx.toTreeNodes(res?.tabs));
       const chat = ctx.registry.getChat?.(chatId);
       const activeTab = ctx.registry.getActiveTabForChat?.(chatId);
       const owned = ctx.registry.listTabsForChat ? ctx.registry.listTabsForChat(chatId) : [];
@@ -287,7 +356,11 @@ export function createNavigationHandlers(ctx) {
         throw new Error(`Tab ${params.tab_id} does not belong to this session (${chatId})`);
       }
 
-      await transport.send('browsingContext.activate', { context: tab.contextId });
+      const { tabId } = ctx.parseContextId(tab.contextId);
+      await transport.send('tabs.activate', {
+        tabId,
+        ...(params.bring_to_front ? { bringToFront: true } : {}),
+      });
       ctx.registry.setActiveTab?.(chatId, tab.tabId);
       const visibility = await ctx
         .evalScript(tab.contextId, 'document.visibilityState')
@@ -310,7 +383,8 @@ export function createNavigationHandlers(ctx) {
         throw new Error(`Tab ${params.tab_id} does not belong to this session (${chatId})`);
       }
 
-      await transport.send('browsingContext.close', { context: tab.contextId });
+      const { tabId } = ctx.parseContextId(tab.contextId);
+      await transport.send('tabs.close', { tabId });
       ctx.registry.removeTab?.(tab.tabId);
       const remaining = ctx.registry.listTabsForChat ? ctx.registry.listTabsForChat(chatId).length : 0;
       return { ok: true, remaining };
@@ -318,14 +392,15 @@ export function createNavigationHandlers(ctx) {
 
     async handle_dialog({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId } = ctx.parseContextId(tab.contextId);
       const action = params.action === 'dismiss' ? 'dismiss' : 'accept';
       const accept = action !== 'dismiss';
       const timeout = Number(params.timeout) || 60_000;
 
       const open = ctx.registry.getOpenPrompt?.(tab.contextId);
       if (open) {
-        await transport.send('browsingContext.handleUserPrompt', {
-          context: tab.contextId,
+        await transport.send('dialog.handle', {
+          tabId,
           accept,
           ...(params.text !== undefined ? { userText: String(params.text) } : {}),
         });
@@ -382,83 +457,33 @@ export function createNavigationHandlers(ctx) {
 
     async wait_for_network({ chatId, params }) {
       const tab = await ctx.getActiveTab(chatId);
+      const { tabId } = ctx.parseContextId(tab.contextId);
       const urlPattern = params.url_pattern || '';
-      const timeout = Number(params.timeout) || 15_000;
+      const timeoutMs = Number(params.timeout) || 15_000;
 
-      let collectorId = null;
-      try {
-        const added = await transport.send('network.addDataCollector', {
-          dataTypes: ['response'],
-          maxEncodedDataSize: 1048576,
-          contexts: [tab.contextId],
-        });
-        collectorId = added?.collector ?? null;
-      } catch {
-        try {
-          const added = await transport.send('network.addDataCollector', {
-            dataTypes: ['response'],
-            maxEncodedDataSize: 1048576,
-          });
-          collectorId = added?.collector ?? null;
-        } catch {}
+      const res = await transport.send(
+        'network.wait',
+        { tabId, urlPattern, timeoutMs },
+        timeoutMs + 2000,
+      );
+
+      if (!res || res.ok === false) {
+        return { ok: false, error: res?.error || 'No matching request within timeout' };
       }
 
-      try {
-        const match = await new Promise((resolve) => {
-          let off = () => {};
-          const timer = setTimeout(() => {
-            off();
-            resolve(null);
-          }, timeout);
-
-          off = ctx.waitNetworkResponse(tab.contextId, ({ entry }) => {
-            if (!urlPattern || entry.url.includes(urlPattern)) {
-              clearTimeout(timer);
-              off();
-              resolve(entry);
-            }
-          });
-        });
-
-        if (!match) {
-          return { ok: false, error: 'No matching request within timeout' };
-        }
-
-        let body = null;
-        if (match.requestId) {
-          try {
-            const dataRes = await transport.send('network.getData', {
-              dataType: 'response',
-              request: match.requestId,
-              ...(collectorId ? { collector: collectorId } : {}),
-            });
-            const bytes = dataRes?.bytes;
-            if (bytes?.type === 'base64') {
-              body = Buffer.from(bytes.value || '', 'base64').toString('utf8').slice(0, 5000);
-            } else if (bytes?.type === 'string') {
-              body = String(bytes.value ?? '').slice(0, 5000);
-            }
-          } catch {}
-        }
-
-        return {
-          ok: true,
-          url: match.url,
-          status: match.status,
-          mimeType: match.mimeType,
-          body,
-        };
-      } finally {
-        if (collectorId) {
-          await transport.send('network.removeDataCollector', { collector: collectorId }).catch(() => {});
-        }
-      }
+      return {
+        ok: true,
+        url: res.url,
+        status: res.status,
+        mimeType: res.mimeType ?? '',
+        body: typeof res.body === 'string' ? res.body.slice(0, 5000) : (res.body ?? null),
+      };
     },
 
     async reattach_debugger() {
       try {
-        const tree = await transport.send('browsingContext.getTree', {}, 5000);
-        ctx.registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
+        const res = await transport.send('tabs.list', {}, 5000);
+        ctx.registry.reconcileTree?.(ctx.toTreeNodes(res?.tabs));
         return { ok: true, recovered: false, reattached: true };
       } catch {
         await transport.close().catch(() => {});

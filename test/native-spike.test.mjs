@@ -197,14 +197,12 @@ test(
   { skip: !existsSync(ZEN_BIN) ? `Zen binary not found at ${ZEN_BIN}` : false, timeout: 60_000 },
   async (t) => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'zen-native-spike-'));
+    const fakeHome = join(tmpRoot, 'home');
     const profileDir = join(tmpRoot, 'profile');
+    const nativeManifestDir = join(fakeHome, '.mozilla', 'native-messaging-hosts');
     mkdirSync(profileDir, { recursive: true });
+    mkdirSync(nativeManifestDir, { recursive: true });
     const socketPath = join(tmpRoot, 'bmcp-zen.sock');
-
-    const nativeManifestDir = defaultNativeManifestDir();
-    const manifestPath = join(nativeManifestDir, `${NATIVE_HOST_NAME}.json`);
-    const hadPriorManifest = existsSync(manifestPath);
-    const priorManifestBytes = hadPriorManifest ? readFileSync(manifestPath) : null;
 
     const { server: httpSrv, baseUrl } = await startFixtureServer();
     let zenProc = null;
@@ -216,11 +214,6 @@ test(
         await new Promise((r) => setTimeout(r, 400));
         if (zenProc.exitCode === null) zenProc.kill('SIGKILL');
       }
-      if (hadPriorManifest) {
-        writeFileSync(manifestPath, priorManifestBytes);
-      } else {
-        rmSync(manifestPath, { force: true });
-      }
       await new Promise((r) => httpSrv.close(r));
       rmSync(tmpRoot, { recursive: true, force: true });
     });
@@ -229,10 +222,10 @@ test(
 
     zenProc = spawn(
       ZEN_BIN,
-      ['--headless', '--no-remote', '--profile', profileDir, baseUrl],
+      ['--headless', '--no-remote', '--profile', profileDir, 'about:blank'],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, ZEN_SOCKET_PATH: socketPath },
+        env: { ...process.env, HOME: fakeHome, ZEN_SOCKET_PATH: socketPath },
       },
     );
     zenProc.stderr.on('data', (d) => zenStderr.push(d.toString('utf8')));
@@ -246,6 +239,13 @@ test(
     const pingRes = await sendSocketRpc(socketPath, { op: 'call', method: 'ping', params: {} });
     assert.equal(pingRes.ok, true, JSON.stringify(pingRes));
     assert.equal(pingRes.result.pong, true);
+
+    const navRes = await sendSocketRpc(socketPath, {
+      op: 'call',
+      method: 'tabs.navigate',
+      params: { url: baseUrl },
+    });
+    assert.equal(navRes.ok, true, JSON.stringify(navRes));
 
     const evalRes = await sendSocketRpc(socketPath, {
       op: 'call',

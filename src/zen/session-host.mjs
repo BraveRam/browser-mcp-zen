@@ -4,85 +4,58 @@ import { createInputHandlers } from './handlers/input.mjs';
 import { createDomScriptHandlers } from './handlers/dom-script.mjs';
 import { createStorageHandlers } from './handlers/storage.mjs';
 
-const BIDI_EVENTS = Object.freeze([
-  'browsingContext.contextCreated',
-  'browsingContext.contextDestroyed',
-  'browsingContext.navigationStarted',
-  'browsingContext.load',
-  'browsingContext.userPromptOpened',
-  'browsingContext.userPromptClosed',
-  'input.fileDialogOpened',
-  'log.entryAdded',
-  'network.beforeRequestSent',
-  'network.responseCompleted',
-]);
-
-/** Convert a plain JS argument into a W3C WebDriver BiDi RemoteValue. */
-export function toBiDiArg(value) {
-  if (value === undefined) return { type: 'undefined' };
-  if (value === null) return { type: 'null' };
-  if (typeof value === 'boolean') return { type: 'boolean', value };
-  if (typeof value === 'string') return { type: 'string', value };
-  if (typeof value === 'number') {
-    if (Number.isNaN(value)) return { type: 'number', value: 'NaN' };
-    if (value === Infinity) return { type: 'number', value: 'Infinity' };
-    if (value === -Infinity) return { type: 'number', value: '-Infinity' };
-    if (Object.is(value, -0)) return { type: 'number', value: '-0' };
-    return { type: 'number', value };
+/**
+ * Parse an extension context identifier (`"<tabId>"` or `"<tabId>:<frameId>"`) into integer IDs.
+ * @param {string|number} contextId
+ * @returns {{ tabId: number, frameId: number }}
+ */
+export function parseContextId(contextId) {
+  if (typeof contextId === 'number' && Number.isInteger(contextId)) {
+    return { tabId: contextId, frameId: 0 };
   }
-  if (Array.isArray(value)) return { type: 'array', value: value.map(toBiDiArg) };
-  if (typeof value === 'object') {
-    return {
-      type: 'object',
-      value: Object.entries(value)
-        .filter(([, v]) => v !== undefined)
-        .map(([k, v]) => [k, toBiDiArg(v)]),
-    };
+  const raw = String(contextId ?? '').trim();
+  if (!raw) {
+    throw new BiDiSessionError('tab-not-responding', `Invalid contextId: ${contextId}`);
   }
-  return { type: 'string', value: String(value) };
+  const colon = raw.indexOf(':');
+  if (colon === -1) {
+    const tabId = Number.parseInt(raw, 10);
+    if (!Number.isInteger(tabId)) {
+      throw new BiDiSessionError('tab-not-responding', `Invalid contextId: ${contextId}`);
+    }
+    return { tabId, frameId: 0 };
+  }
+  const tabId = Number.parseInt(raw.slice(0, colon), 10);
+  const frameId = Number.parseInt(raw.slice(colon + 1), 10);
+  if (!Number.isInteger(tabId)) {
+    throw new BiDiSessionError('tab-not-responding', `Invalid contextId: ${contextId}`);
+  }
+  return { tabId, frameId: Number.isInteger(frameId) ? frameId : 0 };
 }
 
-/** Convert a W3C WebDriver BiDi RemoteValue into a plain JS value. */
-export function fromBiDiValue(rv) {
-  if (!rv || typeof rv !== 'object') return rv;
-  switch (rv.type) {
-    case 'undefined':
-      return undefined;
-    case 'null':
-      return null;
-    case 'boolean':
-    case 'string':
-    case 'date':
-      return rv.value;
-    case 'number':
-      if (rv.value === 'NaN') return NaN;
-      if (rv.value === 'Infinity') return Infinity;
-      if (rv.value === '-Infinity') return -Infinity;
-      if (rv.value === '-0') return -0;
-      return rv.value;
-    case 'bigint':
-      return String(rv.value);
-    case 'array':
-    case 'set':
-      return Array.isArray(rv.value) ? rv.value.map(fromBiDiValue) : [];
-    case 'object':
-    case 'map':
-      if (!Array.isArray(rv.value)) return {};
-      return Object.fromEntries(
-        rv.value.map(([k, v]) => [typeof k === 'string' ? k : String(fromBiDiValue(k)), fromBiDiValue(v)]),
-      );
-    case 'regexp':
-      return String(rv.value?.pattern ?? '');
-    case 'node':
-      return { sharedId: rv.sharedId, ...(rv.value || {}) };
-    default:
-      return rv.value !== undefined ? rv.value : rv;
-  }
+export function normalizeUserContext(raw) {
+  if (!raw || raw === 'firefox-default') return 'default';
+  return String(raw);
 }
 
-function formatExceptionText(details) {
-  if (!details) return 'Script execution threw an exception';
-  return details.text || details.exception?.value?.message || fromBiDiValue(details.exception) || 'Script exception';
+export function toTreeNodes(tabs) {
+  return (Array.isArray(tabs) ? tabs : []).map((t) => ({
+    context: t.contextId ?? String(t.id ?? t.tabId),
+    url: t.url || 'about:blank',
+    title: t.title || '',
+    userContext: normalizeUserContext(t.userContext || t.cookieStoreId),
+    clientWindow: t.windowId ?? null,
+    parent: null,
+  }));
+}
+
+function resolveTabContextKey(ev) {
+  if (ev?.tabId != null) return String(ev.tabId);
+  if (typeof ev?.contextId === 'string' && ev.contextId) {
+    return ev.contextId.split(':')[0];
+  }
+  if (ev?.id != null) return String(ev.id);
+  return null;
 }
 
 function createKeyedMutex() {
@@ -105,8 +78,8 @@ function createKeyedMutex() {
 }
 
 /**
- * Coordinates the live Zen WebDriver BiDi session across concurrent MCP chat sessions.
- * Owns event subscription, per-tab serialization, short global input locking, and handler routing.
+ * Coordinates the live Zen WebExtension session across concurrent MCP chat sessions.
+ * Owns event wiring, per-tab serialization, short global input locking, and handler routing.
  */
 export function createZenSessionHost({
   transport,
@@ -165,40 +138,53 @@ export function createZenSessionHost({
     eventsWired = true;
 
     unsubscribers.push(
-      transport.onEvent('browsingContext.contextCreated', (ev) => {
-        registry?.onContextCreated?.(ev);
+      transport.onEvent('tab.created', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        registry?.onContextCreated?.({
+          context,
+          url: ev.url || 'about:blank',
+          userContext: normalizeUserContext(ev.userContext || ev.cookieStoreId),
+          clientWindow: ev.windowId ?? null,
+          originalOpener: ev.openerTabId != null ? String(ev.openerTabId) : null,
+        });
       }),
-      transport.onEvent('browsingContext.contextDestroyed', (ev) => {
-        registry?.onContextDestroyed?.(ev.context);
-        notifyWaiters(promptClosedWaiters, ev.context, { context: ev.context, tabClosed: true });
+      transport.onEvent('tab.removed', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        registry?.onContextDestroyed?.(context);
+        notifyWaiters(promptClosedWaiters, context, { context, tabClosed: true });
       }),
-      transport.onEvent('browsingContext.navigationStarted', (ev) => {
-        if (ev?.context && ev?.url) registry?.onContextNavigated?.(ev.context, ev.url);
+      transport.onEvent('tab.navigated', (ev) => {
+        if (ev?.frameId && ev.frameId > 0) return;
+        const context = resolveTabContextKey(ev);
+        if (!context || !ev?.url) return;
+        registry?.onContextNavigated?.(context, ev.url, ev.title);
       }),
-      transport.onEvent('browsingContext.load', (ev) => {
-        if (ev?.context && ev?.url) registry?.onContextNavigated?.(ev.context, ev.url);
-      }),
-      transport.onEvent('browsingContext.userPromptOpened', async (ev) => {
+      transport.onEvent('prompt.opened', async (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        const { tabId } = parseContextId(context);
         const prompt = {
-          context: ev.context,
+          context,
+          tabId,
           type: ev.type,
           message: ev.message || '',
           defaultValue: ev.defaultValue,
-          handler: ev.handler,
         };
-        registry?.setOpenPrompt?.(ev.context, prompt);
+        registry?.setOpenPrompt?.(context, prompt);
 
-        const armed = registry?.consumeArmedDialog?.(ev.context);
+        const armed = registry?.consumeArmedDialog?.(context);
         if (armed) {
-          const accept = armed.accept ?? (armed.action !== 'dismiss');
+          const accept = armed.accept ?? armed.action !== 'dismiss';
           let resolution;
           try {
-            await transport.send('browsingContext.handleUserPrompt', {
-              context: ev.context,
+            await transport.send('dialog.handle', {
+              tabId,
               accept: Boolean(accept),
               ...(armed.text !== undefined && ev.type === 'prompt' ? { userText: String(armed.text) } : {}),
             });
-            registry?.clearOpenPrompt?.(ev.context);
+            registry?.clearOpenPrompt?.(context);
             resolution = {
               ok: true,
               dialog_type: ev.type,
@@ -207,56 +193,63 @@ export function createZenSessionHost({
               answered_by: 'armed_handle_dialog',
             };
           } catch (err) {
-            resolution = { ok: false, error: err?.message || 'handleUserPrompt failed', dialog_type: ev.type };
+            resolution = { ok: false, error: err?.message || 'dialog.handle failed', dialog_type: ev.type };
           }
-          armedResolutions.set(ev.context, resolution);
+          armedResolutions.set(context, resolution);
           if (typeof armed.resolve === 'function') armed.resolve(resolution);
-          notifyWaiters(promptOpenedWaiters, ev.context, { ...prompt, armedResolution: resolution });
+          notifyWaiters(promptOpenedWaiters, context, { ...prompt, armedResolution: resolution });
           return;
         }
 
-        notifyWaiters(promptOpenedWaiters, ev.context, prompt);
+        notifyWaiters(promptOpenedWaiters, context, prompt);
       }),
-      transport.onEvent('browsingContext.userPromptClosed', (ev) => {
-        registry?.clearOpenPrompt?.(ev.context);
-        notifyWaiters(promptClosedWaiters, ev.context, ev);
+      transport.onEvent('prompt.closed', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        registry?.clearOpenPrompt?.(context);
+        notifyWaiters(promptClosedWaiters, context, ev);
       }),
-      transport.onEvent('input.fileDialogOpened', (ev) => {
-        registry?.onFileDialogOpened?.(ev);
-        notifyWaiters(fileDialogWaiters, ev.context, ev);
+      transport.onEvent('fileDialog.opened', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        const normalized = { ...ev, context };
+        registry?.onFileDialogOpened?.(normalized);
+        notifyWaiters(fileDialogWaiters, context, normalized);
       }),
-      transport.onEvent('log.entryAdded', (ev) => {
-        const contextId = ev?.source?.context;
-        if (!contextId) return;
-        registry?.pushConsoleLog?.(contextId, {
+      transport.onEvent('console.entry', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        registry?.pushConsoleLog?.(context, {
           type: ev.level || ev.type || 'log',
           text: ev.text ?? '',
           timestamp: ev.timestamp ?? Date.now(),
         });
       }),
-      transport.onEvent('network.beforeRequestSent', (ev) => {
-        if (!ev?.context) return;
-        registry?.pushNetworkEntry?.(ev.context, {
+      transport.onEvent('network.request', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
+        registry?.pushNetworkEntry?.(context, {
           kind: 'request',
-          requestId: ev.request?.request,
-          url: ev.request?.url || '',
-          method: ev.request?.method || 'GET',
+          requestId: ev.requestId,
+          url: ev.url || '',
+          method: ev.method || 'GET',
           timestamp: ev.timestamp ?? Date.now(),
         });
       }),
-      transport.onEvent('network.responseCompleted', (ev) => {
-        if (!ev?.context) return;
+      transport.onEvent('network.response', (ev) => {
+        const context = resolveTabContextKey(ev);
+        if (!context) return;
         const entry = {
           kind: 'response',
-          requestId: ev.request?.request,
-          url: ev.response?.url || ev.request?.url || '',
-          status: ev.response?.status,
-          mimeType: ev.response?.mimeType || '',
-          headers: ev.response?.headers || [],
+          requestId: ev.requestId,
+          url: ev.url || '',
+          status: ev.status,
+          mimeType: ev.mimeType || '',
+          headers: ev.headers || [],
           timestamp: ev.timestamp ?? Date.now(),
         };
-        registry?.pushNetworkEntry?.(ev.context, entry);
-        notifyWaiters(networkWaiters, ev.context, { event: ev, entry });
+        registry?.pushNetworkEntry?.(context, entry);
+        notifyWaiters(networkWaiters, context, { event: ev, entry });
       }),
     );
   }
@@ -266,9 +259,8 @@ export function createZenSessionHost({
     wireEventsOnce();
     const sid = await transport.ensureSession();
     if (subscribedSessionId !== sid) {
-      await transport.send('session.subscribe', { events: BIDI_EVENTS });
-      const tree = await transport.send('browsingContext.getTree', {});
-      registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
+      const res = await transport.send('tabs.list', {});
+      registry.reconcileTree?.(toTreeNodes(res?.tabs));
       subscribedSessionId = sid;
     }
     return sid;
@@ -279,14 +271,17 @@ export function createZenSessionHost({
     const existing = registry.getChat?.(chatId);
     if (existing) return existing;
 
-    let userContext = opts.userContext || 'default';
+    let userContext = normalizeUserContext(opts.userContext);
     let createdContainer = false;
     if (isolateContainers || opts.isolateContainers) {
-      const res = await transport.send('browser.createUserContext', {});
-      if (res?.userContext) {
-        userContext = res.userContext;
+      const res = await transport.send('containers.create', {
+        name: `bmcp-${String(chatId).slice(0, 12)}`,
+      });
+      const uc = res?.userContext || res?.cookieStoreId;
+      if (uc) {
+        userContext = uc;
         createdContainer = true;
-        chatContainers.set(chatId, userContext);
+        chatContainers.set(chatId, uc);
       }
     }
     return registry.ensureChat(chatId, { ...opts, userContext, createdContainer });
@@ -296,7 +291,8 @@ export function createZenSessionHost({
     await resolveDependencies();
     const tabs = registry.listTabsForChat ? [...registry.listTabsForChat(chatId)] : [];
     for (const tab of tabs) {
-      await transport.send('browsingContext.close', { context: tab.contextId }).catch(() => {});
+      const { tabId } = parseContextId(tab.contextId);
+      await transport.send('tabs.close', { tabId }).catch(() => {});
       registry.removeTab?.(tab.tabId);
     }
     registry.releaseChat?.(chatId);
@@ -304,7 +300,7 @@ export function createZenSessionHost({
     const ownedContainer = chatContainers.get(chatId);
     if (ownedContainer) {
       chatContainers.delete(chatId);
-      await transport.send('browser.removeUserContext', { userContext: ownedContainer }).catch(() => {});
+      await transport.send('containers.remove', { userContext: ownedContainer }).catch(() => {});
     }
   }
 
@@ -313,8 +309,8 @@ export function createZenSessionHost({
     let tab = registry.getActiveTabForChat?.(chatId, tabId);
     if (tab) return tab;
 
-    const tree = await transport.send('browsingContext.getTree', {});
-    registry.reconcileTree?.(tree?.contexts ?? tree?.nodes ?? []);
+    const listRes = await transport.send('tabs.list', {});
+    registry.reconcileTree?.(toTreeNodes(listRes?.tabs));
     tab = registry.getActiveTabForChat?.(chatId, tabId);
     if (tab) return tab;
 
@@ -323,17 +319,17 @@ export function createZenSessionHost({
     }
 
     const chat = registry.getChat?.(chatId) || (await openChat(chatId));
-    const userContext = chat?.userContext || 'default';
-    const created = await transport.send('browsingContext.create', {
-      type: 'tab',
-      background: true,
+    const userContext = normalizeUserContext(chat?.userContext);
+    const created = await transport.send('tabs.create', {
+      url: 'about:blank',
+      active: false,
       ...(userContext !== 'default' ? { userContext } : {}),
     });
     const reg = registry.registerTab({
       ownerChatId: chatId,
-      contextId: created.context,
-      url: 'about:blank',
-      title: '',
+      contextId: created.contextId ?? String(created.id ?? created.tabId),
+      url: created.url || 'about:blank',
+      title: created.title || '',
       userContext,
     });
     tab = reg?.tab ?? reg;
@@ -341,38 +337,50 @@ export function createZenSessionHost({
     return tab;
   }
 
-  async function evalScript(contextId, expression, { sandbox, awaitPromise = true, resultOwnership = 'none', timeoutMs } = {}) {
-    const target = sandbox ? { context: contextId, sandbox } : { context: contextId };
+  async function evalScript(
+    contextId,
+    expression,
+    { world = 'MAIN', sandbox, awaitPromise = true, timeoutMs } = {},
+  ) {
+    const { tabId, frameId } = parseContextId(contextId);
     const res = await transport.send(
-      'script.evaluate',
-      { expression, target, awaitPromise, resultOwnership },
-      timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
-    );
-    if (res?.type === 'exception') {
-      throw new Error(formatExceptionText(res.exceptionDetails));
-    }
-    return resultOwnership === 'root' ? res?.result : fromBiDiValue(res?.result);
-  }
-
-  async function callPageScript(contextId, fnOrDecl, args = [], { sandbox, awaitPromise = true, resultOwnership = 'none', timeoutMs } = {}) {
-    if (!fnOrDecl) throw new Error('Missing page script helper');
-    const functionDeclaration = typeof fnOrDecl === 'function' ? fnOrDecl.toString() : String(fnOrDecl);
-    const target = sandbox ? { context: contextId, sandbox } : { context: contextId };
-    const res = await transport.send(
-      'script.callFunction',
+      'script.eval',
       {
-        functionDeclaration,
-        target,
-        arguments: args.map(toBiDiArg),
+        tabId,
+        ...(frameId ? { frameId } : {}),
+        code: expression,
+        world: sandbox ? 'ISOLATED' : world,
+        ...(sandbox ? { sandbox } : {}),
         awaitPromise,
-        resultOwnership,
       },
       timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
     );
-    if (res?.type === 'exception') {
-      throw new Error(formatExceptionText(res.exceptionDetails));
-    }
-    return resultOwnership === 'root' ? res?.result : fromBiDiValue(res?.result);
+    return res?.result;
+  }
+
+  async function callPageScript(
+    contextId,
+    fnOrDecl,
+    args = [],
+    { world = 'MAIN', sandbox, awaitPromise = true, timeoutMs } = {},
+  ) {
+    if (!fnOrDecl) throw new Error('Missing page script helper');
+    const { tabId, frameId } = parseContextId(contextId);
+    const fnSource = typeof fnOrDecl === 'function' ? fnOrDecl.toString() : String(fnOrDecl);
+    const res = await transport.send(
+      'script.call',
+      {
+        tabId,
+        ...(frameId ? { frameId } : {}),
+        fnSource,
+        args,
+        world: sandbox ? 'ISOLATED' : world,
+        ...(sandbox ? { sandbox } : {}),
+        awaitPromise,
+      },
+      timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+    );
+    return res?.result;
   }
 
   const ctx = {
@@ -384,14 +392,14 @@ export function createZenSessionHost({
       return scripts;
     },
     fetchImpl,
+    parseContextId,
+    toTreeNodes,
     ensureSession,
     openChat,
     closeChat,
     getActiveTab,
     evalScript,
     callPageScript,
-    toBiDiArg,
-    fromBiDiValue,
     withTabLock,
     withInputLock: (fn) => withSingleLock('__input__', fn),
     waitPromptOpened: (contextId, handler) => addWaiter(promptOpenedWaiters, contextId, handler),
