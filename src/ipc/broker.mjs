@@ -22,12 +22,20 @@ const DEFAULT_SPAWN_WAIT_MS = 5000;
 const POLL_INTERVAL_MS = 25;
 
 /**
- * Compute deterministic Unix socket and lockfile paths for a given Zen BiDi URL.
- * @param {string} bidiUrl
+ * Compute deterministic Unix socket and lockfile paths.
+ * Without `bidiUrl`, returns the native-host default (`$XDG_RUNTIME_DIR/bmcp-zen.sock`).
+ * With `bidiUrl`, returns a per-URL hashed socket path for BiDi broker compatibility.
+ * @param {string=} bidiUrl
  * @param {string=} runtimeDir
  * @returns {{ socketPath: string, lockPath: string }}
  */
 export function defaultBrokerPaths(bidiUrl, runtimeDir = process.env.XDG_RUNTIME_DIR || os.tmpdir()) {
+  if (!bidiUrl) {
+    return {
+      socketPath: join(runtimeDir, 'bmcp-zen.sock'),
+      lockPath: join(runtimeDir, 'bmcp-zen.lock'),
+    };
+  }
   const hash = createHash('sha256').update(String(bidiUrl)).digest('hex').slice(0, 12);
   return {
     socketPath: join(runtimeDir, `bmcp-zen-${hash}.sock`),

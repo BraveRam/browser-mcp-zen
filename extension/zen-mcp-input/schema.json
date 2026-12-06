@@ -1,0 +1,33 @@
+[
+  {
+    "namespace": "zenMcpInput",
+    "description": "Privileged input and page execution bridge for browser-mcp-zen.",
+    "functions": [
+      {
+        "name": "ping",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      },
+      {
+        "name": "evalInTab",
+        "type": "function",
+        "async": true,
+        "parameters": [
+          {
+            "name": "options",
+            "type": "object",
+            "properties": {
+              "tabId": {
+                "type": "integer"
+              },
+              "code": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

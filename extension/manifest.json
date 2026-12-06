@@ -1,0 +1,39 @@
+{
+  "manifest_version": 2,
+  "name": "Browser MCP Zen",
+  "version": "0.1.0",
+  "description": "Native WebExtension bridge for browser-mcp-zen",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-mcp-zen@braveram.local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "cookies",
+    "contextualIdentities",
+    "scripting",
+    "webNavigation",
+    "webRequest",
+    "webRequestBlocking",
+    "nativeMessaging",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["framing.js", "background.js"],
+    "persistent": true
+  },
+  "experiment_apis": {
+    "zenMcpInput": {
+      "schema": "zen-mcp-input/schema.json",
+      "parent": {
+        "scopes": ["addon_parent"],
+        "script": "zen-mcp-input/parent.js",
+        "events": ["startup"],
+        "paths": [["zenMcpInput"]]
+      }
+    }
+  }
+}
