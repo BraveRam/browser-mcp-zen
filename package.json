@@ -1,7 +1,7 @@
 {
   "name": "browser-mcp-zen",
   "version": "1.0.0",
-  "description": "Browser MCP for Mozilla Zen via W3C WebDriver BiDi",
+  "description": "Browser MCP for Mozilla Zen via WebExtension and Native Messaging",
   "type": "module",
   "main": "src/index.mjs",
   "bin": {

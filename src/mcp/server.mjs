@@ -17,7 +17,7 @@ import {
   resolveConstrainedWritePath,
 } from '../security/path-confinement.mjs';
 
-const REPO_URL = 'https://github.com/Agent360dk/browser-mcp';
+const REPO_URL = 'https://github.com/BraveRam/browser-mcp-zen';
 const ISSUE_TEMPLATES = Object.freeze({
   wish: 'wish.yml',
   use_case: 'use-case.yml',
@@ -126,7 +126,8 @@ function buildAboutResult(args, pkgVersion) {
           {
             name: 'Browser MCP for Mozilla Zen',
             version: pkgVersion,
-            transport: 'WebDriver BiDi',
+            transport: 'WebExtension + Native Messaging',
+            extension: 'browser-mcp-zen@braveram.local',
             repo: REPO_URL,
             wishlist: `${REPO_URL}/blob/main/WISHLIST.md`,
             use_cases: `${REPO_URL}/blob/main/USE_CASES.md`,
@@ -243,14 +244,14 @@ export function createBrowserMcpServer({
 
     if (!gatewayConnected && !healthInfo) {
       findings.push(
-        'The browser has not been used in this chat yet, so there is no BiDi broker connection to measure. That is not an error.',
+        'The browser has not been used in this chat yet, so there is no Native Messaging broker connection to measure. That is not an error.',
       );
     } else if (healthInfo && healthInfo.connected === false) {
       findings.push(
-        healthInfo.reason || 'The MCP server is not connected to Mozilla Zen over WebDriver BiDi.',
+        healthInfo.reason || 'The MCP server is not connected to the Mozilla Zen extension over Native Messaging.',
       );
       fixSteps.push(
-        'Ensure Mozilla Zen is running with --remote-debugging-port=9222 (or ZEN_BIDI_URL matches Zen) and no stale WebDriver BiDi session is holding the single active session slot.',
+        'Ensure Mozilla Zen is running with the browser-mcp-zen@braveram.local extension enabled (run `node bin/install-zen-ext.mjs --check` to verify the .xpi, Native Messaging manifest, and user.js prefs).',
       );
     }
 

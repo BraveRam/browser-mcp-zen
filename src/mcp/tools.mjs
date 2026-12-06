@@ -55,7 +55,7 @@ export function resolveToolTimeout(spec, args) {
   return spec.timeoutMs(args || {});
 }
 
-export const ZEN_INSTRUCTIONS = `You control the user's real Mozilla Zen browser via WebDriver BiDi through this MCP server.
+export const ZEN_INSTRUCTIONS = `You control the user's real Mozilla Zen browser through this MCP server (via the browser-mcp-zen MV2 WebExtension and Native Messaging host).
 
 ## Key behaviors
 - Always use browser_ask_user when you need credentials, 2FA codes, CAPTCHA help, or user choices.
